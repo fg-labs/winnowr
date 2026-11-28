@@ -21,8 +21,14 @@ problem at once:
   still reads the not-difficult regions with `--abstain-actions`, which `check-models` is not
   given. While a model cannot be read, every BED counts as used;
 - the models' reference is that of `--reference` (a FASTA with its `.fai`, or the `.fai`
-  itself; only the index is read) and of `--vcf` (only its header is read, so it need not be
+  itself; only the index is read) and of `--vcf` (its header is read, so it need not be
   indexed or compressed, though `score` needs it bgzipped and indexed);
+- the models were trained on every contig `--vcf` has records on, when it has an index (a tabix or
+  CSI index beside it, as `score` needs): `score` writes the calls on other contigs unscored (see
+  [Model files](../user-guide/model-files.md#contigs)). It reads the index, and the first record
+  of each such contig that has records (an index that cannot be read is an error, as in `score`,
+  and, as there, one corrupt past its first bytes can crash it).
+  Without an index, this is not checked;
 - the reads were aligned as the models' training reads were: the header of `--alignments` (a
   BAM or CRAM; only its header is read, so no reference is needed), with `--alignment-tags` over
   it, or `--alignment-tags` alone, which is compared on the tags given only (see
@@ -50,9 +56,10 @@ planned region BEDs and reports their problems together, including every unreada
 and every required BED with no interval on the models' contigs. The BEDs come after the evidence
 tables so that one producer can feed an evidence stream and then a BED stream. `model_unreadable`,
 `input_unreadable`, `reference_not_checked`, `not_difficult_missing`,
-`alignment_provenance_unknown` and `alignment_header_mixed` are `check-models`' own (`score` logs
-the last as a warning when it reads the header),
-and so is reading every BED given.
+`alignment_provenance_unknown`, `alignment_header_mixed` and `contigs_unscored` are
+`check-models`' own (`score` logs `alignment_header_mixed` as a warning when it reads the header,
+and warns of the calls on contigs the models were not trained on, counting them, after writing the
+VCF), and so is reading every BED given.
 
 ## Usage
 
@@ -91,7 +98,7 @@ know.
 | `region_repeated` | error | a `--regions` name is given twice |
 | `region_unreadable` | error, or warning | a region BED cannot be read; a warning for a BED `score` does not read |
 | `region_contigs` | error, or warning | a region BED has no interval on the models' contigs; a warning for a BED `score` does not read |
-| `input_unreadable` | error | `--reference`, `--vcf` or `--alignments` cannot be read, or `--alignment-tags` cannot be validated |
+| `input_unreadable` | error | `--reference`, `--vcf` (or the index beside it, when it has one) or `--alignments` cannot be read, or `--alignment-tags` cannot be validated |
 | `pileup_alignment_passes` | warning | a model of the `alignments` source counts its pileup with another base quality or flank than its alignment settings, so `score` reads the reads twice |
 | `region_unused` | warning | a `--regions` BED no model uses (other than the not-difficult regions) |
 | `region_ambiguous` | error | several BEDs of a region beside the models (e.g. `.bed.gz` and `.bed`) with different intervals |
@@ -103,6 +110,7 @@ know.
 | `other_winnowr_version` | warning | a model was trained by another winnowr version |
 | `no_reference_contigs` | warning | a model records no reference contigs, so its reference cannot be checked |
 | `reference_not_checked` | warning | neither `--reference` nor `--vcf` was given |
+| `contigs_unscored` | warning | `--vcf` (when indexed) has records on contigs the models were not trained on, whose calls `score` writes unchanged; the message names them, in header order (at most ten, then how many more); any record counts, where `score` counts only the calls of the models' variant types |
 | `alignment_provenance_differs` | warning, or error with `--strict-provenance` | the models record different alignment provenance |
 | `alignment_provenance_mismatch` | warning, or error with `--strict-provenance` | the models' alignment provenance differs from the reads' (`--alignments` or `--alignment-tags`) on a compared tag (not metadata such as `version`, `source`, `options-inference` or the internal merge bookkeeping `winnowr-merged-complete`; only the tags given, for `--alignment-tags` alone); the problem lists the `differences` |
 | `alignment_provenance_indeterminate` | warning, or error with `--strict-provenance` | both the models and reads record `mixed` on a compared tag; equal markers do not establish agreement because they do not retain the underlying values |

@@ -2,7 +2,7 @@
 //! and reports what they need and every problem found (see [`crate::model_set`]), as text or as
 //! a JSON summary of schema version [`SCHEMA_VERSION`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -14,6 +14,7 @@ use crate::alignment_provenance::{
     AlignmentProvenance, AlignmentTags, ProvenanceFrom, ReadsAlignment, UnknownReason,
     resolve_reads,
 };
+use crate::common::{UNSCORED_CONTIGS_NAMED, bounded_list, counted};
 use crate::feature_source::FeatureSource;
 use crate::io::same_input_path;
 use crate::model::{ModelFile, ModelInfo, ReferenceContigs, UnsupportedFormatVersion};
@@ -43,7 +44,8 @@ pub struct CheckInputs<'a> {
     pub regions: &'a [NamedBed],
     /// A FASTA with its `.fai` beside it, or the `.fai`: its index's contig lengths.
     pub reference: Option<&'a Path>,
-    /// The VCF to be scored: its header's contig lengths.
+    /// The VCF to be scored: its header's contig lengths and, when it is indexed, the contigs it
+    /// has records on.
     pub vcf: Option<&'a Path>,
     /// The BAM or CRAM of the reads to be scored: its header's alignment provenance.
     pub alignments: Option<&'a Path>,
@@ -298,8 +300,10 @@ fn read_models(files: &[ModelFile]) -> Vec<Result<ModelInfo, Problem>> {
 /// Checks a model set against its inputs: reads each model's information (never its booster),
 /// the reference's and the VCF's contig lengths and the region BEDs, and runs every check (see
 /// [`check_model_set`]), with the warnings `score` gives elsewhere or not at all: that the models'
-/// reference is not checked ([`Check::ReferenceNotChecked`]), and that an indel genotype model
-/// has no not-difficult regions ([`Check::NotDifficultMissing`]).
+/// reference is not checked ([`Check::ReferenceNotChecked`]), that an indel genotype model
+/// has no not-difficult regions ([`Check::NotDifficultMissing`]), and that an indexed VCF has
+/// records on contigs the models were not trained on ([`Check::ContigsUnscored`], which `score`
+/// warns of, with the number of calls, only after writing).
 #[must_use]
 pub fn check_models(inputs: &CheckInputs<'_>) -> Report {
     // The models, the reference index and the VCF header are read in parallel (the reads'
@@ -343,6 +347,9 @@ pub fn check_models(inputs: &CheckInputs<'_>) -> Report {
             Some((path, Err(error))) => problems.push(input_unreadable(option, path, error)),
             None => {}
         }
+    }
+    if let Some((path, Ok(lengths))) = &vcf {
+        problems.extend(unscored_contigs(path, lengths, &infos));
     }
     // Given but unreadable is an InputUnreadable error, not this.
     if inputs.reference.is_none() && inputs.vcf.is_none() {
@@ -577,6 +584,43 @@ fn region_input(
         digest: read.map(|r| r.digest.clone()),
         verified: read.and_then(ResolvedRegion::verified),
     }
+}
+
+/// The [`Check::ContigsUnscored`] problem of a VCF to be scored (at `path`, whose header declares
+/// `declared`) with records on contigs no model of `infos` was trained on: `score` writes any calls
+/// on them unscored. The contigs are named in header order, at most [`UNSCORED_CONTIGS_NAMED`].
+/// `None` if there are none, no model can be read, or the VCF has no index (its records are not
+/// read: see [`crate::vcf::contigs_with_records`]); an [`Check::InputUnreadable`] error if it has
+/// an index but cannot be read by region (as `score` would fail to).
+fn unscored_contigs(
+    path: &Path,
+    declared: &ReferenceContigs,
+    infos: &[&ModelInfo],
+) -> Option<Problem> {
+    if infos.is_empty() {
+        return None;
+    }
+    let trained: HashSet<&str> =
+        infos.iter().flat_map(|info| info.contigs.iter().map(String::as_str)).collect();
+    let others: Vec<&str> =
+        declared.keys().map(String::as_str).filter(|contig| !trained.contains(contig)).collect();
+    // Read even with no other contigs: an index that cannot be read is an error, as in `score`.
+    let found = match crate::vcf::contigs_with_records(path, &others) {
+        Ok(found) => found?,
+        Err(error) => return Some(input_unreadable("--vcf", path, &error)),
+    };
+    if found.is_empty() {
+        return None;
+    }
+    let message = format!(
+        "VCF {} has records on {} the models were not trained on: {}; score writes any calls on \
+         them unscored, as the models score only the calls on the contigs of their training \
+         tables",
+        path.display(),
+        counted(found.len(), "contig"),
+        bounded_list(&found, UNSCORED_CONTIGS_NAMED)
+    );
+    Some(Problem::warning(Check::ContigsUnscored, None, message))
 }
 
 /// The [`Check::InputUnreadable`] problem of an input that cannot be read.
@@ -902,6 +946,157 @@ mod tests {
             let message = &report.problems[0].message;
             assert!(message.starts_with(&format!("VCF {} is not on the reference", vcf.display())));
         }
+    }
+
+    /// An indexed VCF with records on contigs the models were not trained on warns, naming
+    /// them; a contig the header declares without records, or a VCF without an index (whose
+    /// records are not read), does not.
+    #[test]
+    fn calls_on_contigs_the_models_were_not_trained_on_warn() {
+        let dir = TempDir::new().unwrap();
+        let mut model = crate::testing::separable_model(Task::Genotype, VariantType::Snp);
+        model.info.alignment = Some(provenance("primary"));
+        let path = dir.path().join("snp.winnowr.json");
+        let models = [path.clone()];
+        // The test VCF header declares chr1 and chr2 (and chr3 here), each of 100000 bp.
+        let header = crate::testing::vcf_header(&[crate::testing::CALL_FIELDS], &["S1"])
+            .replace("#CHROM", "##contig=<ID=chr3,length=100000>\n#CHROM");
+        let record = |contig: &str| format!("{contig}\t100\t.\tA\tC\t50\tPASS\t.\tGT\t0/1");
+        let records = [record("chr1"), record("chr2")];
+        let records: Vec<&str> = records.iter().map(String::as_str).collect();
+        let vcf = crate::testing::write_indexed_vcf(dir.path(), "in.vcf.gz", &header, &records);
+        let lengths = |contigs: &[&str]| -> ReferenceContigs {
+            contigs.iter().map(|contig| ((*contig).to_string(), Some(100_000))).collect()
+        };
+        // The report of `input` against a model trained on `contigs`.
+        let mut checked_with = |input: &Path, contigs: &[&str]| {
+            model.info.contigs = contigs.iter().map(|contig| (*contig).to_string()).collect();
+            model.info.reference_contigs = Some(lengths(contigs));
+            model.save(&path).unwrap();
+            check_models(&CheckInputs { vcf: Some(input), ..inputs(&models) })
+        };
+
+        let report = checked_with(&vcf, &["chr1"]);
+        assert_eq!(checks(&report), [Check::ContigsUnscored], "{:?}", report.problems);
+        assert!(report.ok);
+        let problem = &report.problems[0];
+        assert_eq!(problem.severity, Severity::Warning);
+        assert_eq!(problem.model, None);
+        let expected = format!(
+            "VCF {} has records on 1 contig the models were not trained on: chr2;",
+            vcf.display()
+        );
+        assert!(problem.message.starts_with(&expected), "{}", problem.message);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["problems"][0]["check"], "contigs_unscored");
+
+        // chr3 has no records.
+        let report = checked_with(&vcf, &["chr1", "chr2"]);
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+
+        // A CSI-indexed BCF of the same records, whose index fetches a contig without records.
+        let bcf = dir.path().join("in.bcf");
+        {
+            use rust_htslib::bcf::{Format, Header, Read as _, Reader, Writer};
+            let mut reader = Reader::from_path(&vcf).unwrap();
+            let header = Header::from_template(reader.header());
+            let mut writer = Writer::from_path(&bcf, &header, false, Format::Bcf).unwrap();
+            for record in reader.records() {
+                let mut record = record.unwrap();
+                writer.translate(&mut record);
+                writer.write(&record).unwrap();
+            }
+        }
+        rust_htslib::bcf::index::build(&bcf, None, 1, rust_htslib::bcf::index::Type::Csi(14))
+            .unwrap();
+        let report = checked_with(&bcf, &["chr1"]);
+        assert_eq!(checks(&report), [Check::ContigsUnscored], "{:?}", report.problems);
+        assert!(
+            report.problems[0].message.contains("1 contig the models were not trained on: chr2;")
+        );
+        let report = checked_with(&bcf, &["chr1", "chr2"]);
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+
+        std::fs::remove_file(dir.path().join("in.vcf.gz.tbi")).unwrap();
+        let report = checked_with(&vcf, &["chr1"]);
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+    }
+
+    /// The unscored contigs are named in header order, at most ten, then how many more; with no
+    /// model readable, nothing is compared; an index that cannot be read is an error, as `score`
+    /// would fail on it.
+    #[test]
+    fn unscored_contigs_are_bounded_and_need_a_readable_model_and_index() {
+        let dir = TempDir::new().unwrap();
+        let models = [save(&dir, "snp.winnowr.json", VariantType::Snp)];
+        // The model is on chr1 (of 1000 bp): give the VCF's chr1 that length too.
+        let contigs: Vec<String> = (2..=13).map(|i| format!("chr{i}")).collect();
+        let declared: String =
+            contigs.iter().map(|contig| format!("##contig=<ID={contig},length=1000>\n")).collect();
+        let header = crate::testing::vcf_header(&[crate::testing::CALL_FIELDS], &["S1"])
+            .replace("##contig=<ID=chr1,length=100000>\n##contig=<ID=chr2,length=100000>\n", "")
+            .replace(
+                "##fileformat=VCFv4.2\n",
+                &format!("##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n{declared}"),
+            );
+        let records: Vec<String> = std::iter::once("chr1")
+            .chain(contigs.iter().map(String::as_str))
+            .map(|contig| format!("{contig}\t100\t.\tA\tC\t50\tPASS\t.\tGT\t0/1"))
+            .collect();
+        let records: Vec<&str> = records.iter().map(String::as_str).collect();
+        let vcf = crate::testing::write_indexed_vcf(dir.path(), "in.vcf.gz", &header, &records);
+        let report = check_models(&CheckInputs { vcf: Some(&vcf), ..inputs(&models) });
+        assert_eq!(checks(&report), [Check::ContigsUnscored], "{:?}", report.problems);
+        let message = &report.problems[0].message;
+        assert!(
+            message.contains(
+                "12 contigs the models were not trained on: chr2, chr3, chr4, chr5, chr6, chr7, \
+                 chr8, chr9, chr10, chr11 and 2 more;"
+            ),
+            "{message}"
+        );
+
+        let unreadable = dir.path().join("cut.winnowr.json");
+        std::fs::write(&unreadable, "{").unwrap();
+        let report = check_models(&CheckInputs {
+            vcf: Some(&vcf),
+            ..inputs(std::slice::from_ref(&unreadable))
+        });
+        assert_eq!(checks(&report), [Check::ModelUnreadable], "{:?}", report.problems);
+
+        // An index that is not one (one corrupt past its first bytes can crash htslib, as in
+        // score: see crate::vcf::open_indexed).
+        std::fs::write(dir.path().join("in.vcf.gz.tbi"), b"not an index").unwrap();
+        let report = check_models(&CheckInputs { vcf: Some(&vcf), ..inputs(&models) });
+        assert_eq!(checks(&report), [Check::InputUnreadable], "{:?}", report.problems);
+        assert!(report.problems[0].message.starts_with("--vcf "), "{:?}", report.problems);
+    }
+
+    /// A VCF on only the trained contigs still has its index read: one that cannot be read is an
+    /// error, as `score` would fail on it, and a readable one gives no problem.
+    #[test]
+    fn a_vcf_on_only_trained_contigs_still_has_its_index_checked() {
+        let dir = TempDir::new().unwrap();
+        let models = [save(&dir, "snp.winnowr.json", VariantType::Snp)];
+        let header = crate::testing::vcf_header(&[crate::testing::CALL_FIELDS], &["S1"])
+            .replace("##contig=<ID=chr1,length=100000>\n##contig=<ID=chr2,length=100000>\n", "")
+            .replace(
+                "##fileformat=VCFv4.2\n",
+                "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n",
+            );
+        let vcf = crate::testing::write_indexed_vcf(
+            dir.path(),
+            "in.vcf.gz",
+            &header,
+            &["chr1\t100\t.\tA\tC\t50\tPASS\t.\tGT\t0/1"],
+        );
+        let report = check_models(&CheckInputs { vcf: Some(&vcf), ..inputs(&models) });
+        assert!(checks(&report).is_empty(), "{:?}", report.problems);
+
+        std::fs::write(dir.path().join("in.vcf.gz.tbi"), b"not an index").unwrap();
+        let report = check_models(&CheckInputs { vcf: Some(&vcf), ..inputs(&models) });
+        assert_eq!(checks(&report), [Check::InputUnreadable], "{:?}", report.problems);
+        assert!(report.problems[0].message.starts_with("--vcf "), "{:?}", report.problems);
     }
 
     /// An input given but unreadable is an error, and not also "not given".

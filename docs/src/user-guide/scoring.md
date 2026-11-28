@@ -9,7 +9,9 @@ winnowr score --vcf sample.vcf.gz --gvcf sample.g.vcf.gz --models snp.winnowr.js
 ```
 
 `--models` takes at most one genotype and one promote model per variant type, all trained on the
-same contigs. `score` scores the calls on those contigs. When the models record their reference's
+same contigs. `score` scores the calls on those contigs, and writes the calls on other contigs
+unchanged, with a warning naming them and the number of calls on each (see
+[Model files](model-files.md#contigs)). When the models record their reference's
 contigs (models trained from tables that record them do), `score` stops with an error if one is
 missing from the VCF's header or has another length there.
 

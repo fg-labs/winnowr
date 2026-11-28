@@ -76,6 +76,9 @@ pub enum Check {
     NoReferenceContigs,
     /// No reference or VCF was given to check the models' reference against.
     ReferenceNotChecked,
+    /// The VCF to be scored has records on contigs the models were not trained on, whose calls
+    /// `score` leaves unscored.
+    ContigsUnscored,
     /// A reference index or VCF given to check the models against cannot be read.
     InputUnreadable,
     /// The models record different alignment provenance: a warning, or an error when strict.
@@ -128,6 +131,7 @@ named_enum!(Check, "check", {
     OtherWinnowrVersion => "other_winnowr_version",
     NoReferenceContigs => "no_reference_contigs",
     ReferenceNotChecked => "reference_not_checked",
+    ContigsUnscored => "contigs_unscored",
     InputUnreadable => "input_unreadable",
     AlignmentProvenanceDiffers => "alignment_provenance_differs",
     AlignmentProvenanceMismatch => "alignment_provenance_mismatch",
