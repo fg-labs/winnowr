@@ -31,8 +31,9 @@ Options:
           read, and the models' reference contigs are checked against its lengths
 
       --vcf <VCF>
-          The VCF to be scored: only its header is read, and the models' reference contigs are
-          checked against its contigs
+          The VCF to be scored: its header is read, and the models' reference contigs are checked
+          against its contigs. With a tabix or CSI index beside it, the contigs it has records on
+          are also checked against the models' contigs (contigs_unscored)
 
       --alignments <ALIGNMENTS>
           The BAM or CRAM of the reads to be scored: only its header is read (no reference is

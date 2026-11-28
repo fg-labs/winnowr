@@ -16,6 +16,17 @@ winnowr score --vcf sample.vcf.gz --gvcf sample.g.vcf.gz \
   --models models/snp.winnowr.json models/indel.winnowr.json -o sample.winnowr.vcf.gz
 ```
 
+`score` scores only the calls on the models' contigs: the contigs of their training tables (the
+`contigs` of each model file; see [Model files](../user-guide/model-files.md)). It writes the
+calls on other contigs unchanged, with their FILTER and no new `WINNOWR_*` annotations. It then
+warns, naming those contigs and the number of calls of the models' variant types on each (the ten
+with the most calls, then how many more), and its closing summary line gives their total. Models
+trained on tables extracted with `extract --contigs` (by default the autosomes `chr1` to
+`chr22`) score only those contigs. To score other contigs, train on tables extracted from them;
+for a train/test split by chromosome, extract every contig and restrict the training tables with
+[`winnowr subset`](subset.md). `winnowr check-models --vcf` reports, before a run, the contigs an
+indexed VCF has records on that the models were not trained on.
+
 Models that record how their training reads were aligned are compared with how the reads were
 aligned (the header of `--alignments` and the `--strlen` and `--pileup` tables, with
 `--alignment-tags` applied over each, which must then agree): a difference is a warning, and with

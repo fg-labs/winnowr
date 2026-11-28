@@ -243,6 +243,45 @@ pub fn fetch_span(
     }
 }
 
+/// The contigs of `contigs` that a local, bgzipped and indexed VCF or BCF has records on, in the
+/// given order, from fetching each by region (a contig without records costs no read), or `None`
+/// if the file is not bgzipped or has no index beside it (see [`index_candidates`]). A contig the
+/// header does not declare
+/// is not looked for. Records at POS 0 are not seen (see [`tabix_scan`]). The file is opened with
+/// [`open_indexed`], so an index corrupt past its first bytes can crash the process.
+///
+/// # Errors
+///
+/// Returns an error if the file has an index beside it but it, or the index, cannot be opened or
+/// read by region (e.g. the index is not one).
+pub fn contigs_with_records<S: AsRef<str>>(
+    path: &Path,
+    contigs: &[S],
+) -> Result<Option<Vec<String>>> {
+    let bgzipped = rust_htslib::bgzf::is_bgzip(path).unwrap_or(false);
+    if !bgzipped || !index_candidates(path).iter().any(|index| index.exists()) {
+        return Ok(None);
+    }
+    let mut reader = open_indexed(path)?;
+    let mut record = reader.empty_record();
+    let mut found = Vec::new();
+    for contig in contigs.iter().map(AsRef::as_ref) {
+        if reader.header().name2rid(contig.as_bytes()).is_err() {
+            continue;
+        }
+        if !fetch_span(&mut reader, contig, 0, None, path)? {
+            continue;
+        }
+        if let Some(read) = reader.read(&mut record) {
+            read.with_context(|| {
+                format!("failed to read a record on {contig} from {}", path.display())
+            })?;
+            found.push(contig.to_string());
+        }
+    }
+    Ok(Some(found))
+}
+
 /// The contigs that a header does not declare, in the given order.
 pub fn missing_contigs<'a, S: AsRef<str>>(header: &HeaderView, contigs: &'a [S]) -> Vec<&'a str> {
     contigs

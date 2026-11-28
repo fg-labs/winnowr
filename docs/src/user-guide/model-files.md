@@ -73,3 +73,17 @@ set of models, without scoring, and reports every problem. When it loads a model
 
 The models given to one `score` run must be trained on the same contigs, with at most one genotype
 and one promote model per variant type.
+
+## Contigs
+
+A model scores only calls on its `contigs`, the contigs of its training tables: `score` writes the
+calls on other contigs unchanged and warns naming them and the number of calls on each (of the
+models' variant types; see
+[score](../tools/score.md)). `reference_contigs` records the lengths of those same contigs only,
+not of every contig in the reference, so a model cannot say which other contigs its reference has.
+A table extracted with `extract --contigs` (by default `chr1` to `chr22`) records only those
+contigs, and so does a model trained on such tables. For a train/test split by chromosome, extract
+every contig and restrict the training tables with [`winnowr subset`](../tools/subset.md), which
+keeps the table's contigs (a model trained on it scores all of them), rather than extracting the
+training chromosomes alone. [`winnowr check-models --vcf`](../tools/check-models.md) warns
+(`contigs_unscored`) when an indexed VCF has records on contigs the models were not trained on.

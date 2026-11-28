@@ -39,6 +39,12 @@ The table records how the sample's reads were aligned (`alignment`), from the `-
 which must then agree; without any of them, from `--alignment-tags` alone. See
 [Alignment provenance](../user-guide/alignment-provenance.md).
 
+The table records `--contigs` (by default `chr1` to `chr22`) as its contigs, and a model trained on
+it scores only the calls on them: `score` writes the calls on other contigs unchanged, with a
+warning. For a train/test split by chromosome, extract every contig and restrict the training
+tables with [`winnowr subset`](subset.md), so that the models score the held-out chromosomes too.
+See [Model files](../user-guide/model-files.md#contigs).
+
 ## Usage
 
 ```console

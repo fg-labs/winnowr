@@ -56,7 +56,7 @@ use crate::regions::{
 use crate::repeat_features::STRLEN_FEATURES;
 use crate::rescore::{Mode, Rule};
 use crate::samples::{PromoteSampleCalls, SampleCalls};
-use crate::scoring::write_scored_vcf;
+use crate::scoring::{ScoredCalls, write_scored_vcf};
 use crate::strlen::{StrlenOptions, StrlenTables, measure_regions, write_strlen_table};
 use crate::stutter::{
     LENGTH_CALL_FEATURES, StutterFit, StutterModel, fit_stutter_from_feature_tables,
@@ -314,7 +314,9 @@ pub(crate) struct ExtractArgs {
     #[arg(long, value_name = "NAME=PATH", num_args = 1..)]
     pub(crate) regions: Vec<NamedBed>,
 
-    /// The contigs to extract.
+    /// The contigs to extract. The table records them, and models trained on it score only the
+    /// calls on them: for a train/test split by chromosome, extract every contig and restrict the
+    /// training tables with `winnowr subset`.
     #[arg(long, num_args = 1.., default_values = AUTOSOMES)]
     pub(crate) contigs: Vec<String>,
 
@@ -994,7 +996,8 @@ pub(crate) struct ScoreArgs {
     pub(crate) vcf: PathBuf,
 
     /// The model files (`<name>.winnowr.json`): at most one genotype and one promote model per
-    /// variant type.
+    /// variant type. They score only the calls on their training contigs: the calls on other
+    /// contigs are written unchanged, with a warning naming those contigs.
     #[arg(long, required = true, num_args = 1..)]
     pub(crate) models: Vec<PathBuf>,
 
@@ -1113,8 +1116,9 @@ pub(crate) struct CheckModelsArgs {
     #[arg(long)]
     pub(crate) reference: Option<PathBuf>,
 
-    /// The VCF to be scored: only its header is read, and the models' reference contigs are
-    /// checked against its contigs.
+    /// The VCF to be scored: its header is read, and the models' reference contigs are checked
+    /// against its contigs. With a tabix or CSI index beside it, the contigs it has records on
+    /// are also checked against the models' contigs (contigs_unscored).
     #[arg(long)]
     pub(crate) vcf: Option<PathBuf>,
 
@@ -3438,7 +3442,10 @@ fn score_with<F: FnOnce()>(
         )?;
         check_output_not_bed_identities(output, &bed_identities)?;
     }
-    write_scored_vcf(&args.vcf, &args.output, decisions, threads, &bed_identities)?;
+    let variant_types: Vec<VariantType> =
+        models.iter().map(|model| model.info.variant_type).collect();
+    let scored = ScoredCalls { contigs: &contigs, variant_types: &variant_types };
+    write_scored_vcf(&args.vcf, &args.output, decisions, scored, threads, &bed_identities)?;
     timer.lap_total("writing the VCF");
     Ok(())
 }
@@ -4586,6 +4593,143 @@ mod tests {
             assert_eq!(scored.iter().filter(|chrom| **chrom == "chr2").count(), CALLS);
         }
 
+        /// The calls of `write_calls_on` on chr1, chr2 and chr3, with only every other chr3 call
+        /// (30) and an MNP on chr1 (neither a SNP nor an indel, so not a call `score` scores),
+        /// and tables of S1 and S2 extracted on `contigs`, with a snp model (`model`) trained on
+        /// them.
+        fn unscored_contig_setup(contigs: &[&str]) -> MixedTables<'static> {
+            let dir = tempfile::TempDir::new().unwrap();
+            write_calls_on(dir.path(), &["chr1", "chr2", "chr3"]);
+            let vcf = dir.path().join("calls.vcf.gz");
+            let mut text = String::new();
+            let mut removed: Vec<String> = Vec::new();
+            for line in read_gzip(&vcf).lines() {
+                if line.starts_with("chr3\t") {
+                    let pos: usize = line.split('\t').nth(1).unwrap().parse().unwrap();
+                    if (pos - 1000) / 200 % 2 == 1 {
+                        removed.push(format!("chr3\t{pos}\t"));
+                        continue;
+                    }
+                }
+                text.push_str(line);
+                text.push('\n');
+                if line.starts_with("chr1\t1000\t") {
+                    text.push_str(
+                        "chr1\t1100\t.\tAC\tGT\t50\tPASS\tDP=20\tGT:GQ:AD\t0/1:50:10,10\n",
+                    );
+                }
+            }
+            std::fs::remove_file(dir.path().join("calls.vcf.gz.tbi")).unwrap();
+            write_bgzf_indexed(&vcf, &text);
+            // hap.py's records of the calls left out go too.
+            let happy = dir.path().join("happy.vcf");
+            let kept: String = std::fs::read_to_string(&happy)
+                .unwrap()
+                .lines()
+                .filter(|line| !removed.iter().any(|prefix| line.starts_with(prefix.as_str())))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            std::fs::write(&happy, kept).unwrap();
+            let tables = MixedTables { dir, folds: &[] };
+            let trained = [tables.extract("S1", contigs), tables.extract("S2", contigs)];
+            tables.train(&trained, "model");
+            tables
+        }
+
+        /// The data records of a VCF (plain or bgzipped), as text lines.
+        fn vcf_records(path: &Path) -> Vec<String> {
+            let text = if crate::common::is_bgzf_path(path) {
+                read_gzip(path)
+            } else {
+                std::fs::read_to_string(path).unwrap()
+            };
+            text.lines().filter(|line| !line.starts_with('#')).map(str::to_string).collect()
+        }
+
+        /// `score` writes the calls on contigs the models were not trained on unchanged, and
+        /// warns naming each such contig with its number of calls (of the models' variant types
+        /// only: not the MNP on chr1, nor, for this snp model, an indel added on chr3), most
+        /// first; the summary line gives their total. The sharded (bgzipped) and the serial
+        /// (plain) writes count alike.
+        #[rstest]
+        #[case::sharded("scored.vcf.gz")]
+        #[case::serial("scored.vcf")]
+        fn score_warns_of_calls_on_contigs_the_models_were_not_trained_on(#[case] output: &str) {
+            let tables = unscored_contig_setup(&["chr2"]);
+            let mut text = read_gzip(&tables.dir.path().join("calls.vcf.gz"));
+            let indel = "chr3\t1100\t.\tA\tAT\t50\tPASS\tDP=20\tGT:GQ:AD\t0/1:50:10,10\n";
+            let at = text.find("chr3\t1400\t").unwrap();
+            text.insert_str(at, indel);
+            let vcf = tables.path("with_indel.vcf.gz");
+            write_bgzf_indexed(Path::new(&vcf), &text);
+            let output = tables.path(output);
+            let args = [
+                "score",
+                "--vcf",
+                &vcf,
+                "--models",
+                &tables.path("model.winnowr.json"),
+                "-o",
+                &output,
+            ];
+            let (result, logs) = captured_logs::capture(|| try_run(&args));
+            result.unwrap();
+            let unscored: Vec<&str> = logs
+                .iter()
+                .filter(|(level, message)| {
+                    *level == log::Level::Warn && message.contains("unscored")
+                })
+                .map(|(_, message)| message.as_str())
+                .collect();
+            assert_eq!(unscored.len(), 1, "{logs:?}");
+            assert!(
+                unscored[0].contains(
+                    "left 90 calls unscored on 2 contigs the models were not trained on: chr1 \
+                     (60 calls), chr3 (30 calls)"
+                ),
+                "{}",
+                unscored[0]
+            );
+            let wrote = logs.iter().find(|(_, message)| message.starts_with("Wrote ")).unwrap();
+            assert!(wrote.1.ends_with(", 90 calls left unscored"), "{}", wrote.1);
+
+            // The calls on chr1 and chr3 are written as they were read; those on chr2 are scored.
+            let (input, scored) = (vcf_records(Path::new(&vcf)), vcf_records(Path::new(&output)));
+            let on = |records: &[String], contig: &str| -> Vec<String> {
+                let prefix = format!("{contig}\t");
+                records.iter().filter(|r| r.starts_with(&prefix)).cloned().collect()
+            };
+            for contig in ["chr1", "chr3"] {
+                assert_eq!(on(&scored, contig), on(&input, contig), "{contig}");
+            }
+            let chr2 = on(&scored, "chr2");
+            assert_eq!(chr2.iter().filter(|r| r.contains("WINNOWR_P=")).count(), CALLS);
+        }
+
+        /// No warning when the models were trained on every contig with calls, and the summary
+        /// line is unchanged.
+        #[test]
+        fn score_does_not_warn_when_the_models_cover_every_called_contig() {
+            let tables = unscored_contig_setup(&["chr1", "chr2", "chr3"]);
+            let (vcf, output) = (tables.path("calls.vcf.gz"), tables.path("scored.vcf.gz"));
+            let args = [
+                "score",
+                "--vcf",
+                &vcf,
+                "--models",
+                &tables.path("model.winnowr.json"),
+                "-o",
+                &output,
+            ];
+            let (result, logs) = captured_logs::capture(|| try_run(&args));
+            result.unwrap();
+            assert!(!logs.iter().any(|(_, message)| message.contains("unscored")), "{logs:?}");
+            let wrote = logs.iter().find(|(_, message)| message.starts_with("Wrote ")).unwrap();
+            assert!(wrote.1.ends_with(" re-genotyped"), "{}", wrote.1);
+            let scored = vcf_records(Path::new(&output));
+            assert_eq!(scored.iter().filter(|r| r.contains("WINNOWR_P=")).count(), 2 * CALLS + 30);
+        }
+
         /// The baseline and genotyper rows of an `evaluate` metrics file: TP, FP, FN, dropped
         /// and flipped.
         fn evaluated_counts(metrics: &Path) -> [[String; 5]; 2] {
@@ -5582,6 +5726,7 @@ mod tests {
                 Path::new(&vcf),
                 Path::new(&bcf),
                 std::collections::HashMap::new(),
+                crate::scoring::ScoredCalls::default(),
                 NonZeroUsize::new(1).unwrap(),
                 &[],
             )

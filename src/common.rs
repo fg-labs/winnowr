@@ -14,6 +14,10 @@ pub const AUTOSOMES: [&str; 22] = [
     "chr22",
 ];
 
+/// The most contigs a warning of calls left unscored (on contigs the models were not trained on)
+/// names, by `score` and `check-models`.
+pub const UNSCORED_CONTIGS_NAMED: usize = 10;
+
 /// A threshold no probability reaches, used to disable an action.
 pub const NEVER: f64 = 1.01;
 
@@ -52,6 +56,25 @@ pub fn repeated<T: Ord>(items: impl IntoIterator<Item = T>) -> Vec<T> {
         }
     }
     repeated
+}
+
+/// The first `limit` of `items` joined with ", ", followed by "and N more" when there are more
+/// (e.g. `a, b and 3 more`), so that a message naming many items stays readable.
+#[must_use]
+pub fn bounded_list<S: AsRef<str>>(items: &[S], limit: usize) -> String {
+    let shown: Vec<&str> = items.iter().take(limit).map(AsRef::as_ref).collect();
+    let rest = items.len() - shown.len();
+    match (shown.is_empty(), rest) {
+        (_, 0) => shown.join(", "),
+        (true, _) => format!("{rest} more"),
+        (false, _) => format!("{} and {rest} more", shown.join(", ")),
+    }
+}
+
+/// `n` and `noun`, plural (with an `s`) unless `n` is 1, e.g. `1 call`, `2 calls`.
+#[must_use]
+pub fn counted(n: usize, noun: &str) -> String {
+    if n == 1 { format!("{n} {noun}") } else { format!("{n} {noun}s") }
 }
 
 /// What a model decides.
@@ -226,6 +249,27 @@ mod tests {
     /// Milliseconds, as a duration.
     fn ms(millis: u64) -> std::time::Duration {
         std::time::Duration::from_millis(millis)
+    }
+
+    #[rstest]
+    #[case::none(&[], 2, "")]
+    #[case::within(&["a", "b"], 2, "a, b")]
+    #[case::over(&["a", "b", "c", "d"], 2, "a, b and 2 more")]
+    #[case::zero_limit(&["a"], 0, "1 more")]
+    fn bounded_lists_name_at_most_the_limit(
+        #[case] items: &[&str],
+        #[case] limit: usize,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(bounded_list(items, limit), expected);
+    }
+
+    #[rstest]
+    #[case(0, "0 calls")]
+    #[case(1, "1 call")]
+    #[case(2, "2 calls")]
+    fn counts_are_plural_unless_one(#[case] n: usize, #[case] expected: &str) {
+        assert_eq!(counted(n, "call"), expected);
     }
 
     #[test]

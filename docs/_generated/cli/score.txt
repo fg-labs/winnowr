@@ -23,7 +23,8 @@ Options:
 
       --models <MODELS>...
           The model files (`<name>.winnowr.json`): at most one genotype and one promote model per
-          variant type
+          variant type. They score only the calls on their training contigs: the calls on other
+          contigs are written unchanged, with a warning naming those contigs
 
   -o, --output <OUTPUT>
           The VCF to write: `.vcf.gz` (or `.vcf.bgz`) is bgzipped and tabix-indexed, `.bcf` is

@@ -19,6 +19,10 @@
 //!   `WINNOWR_REGENOTYPE`, adding an ALT allele when needed (see
 //!   [`crate::regenotype::regenotyped_alleles`]); Number=A/R/G fields get missing values for new
 //!   alleles.
+//!
+//! Models score only the calls on their contigs (those of their training tables): the calls
+//! on other contigs are written unchanged, and counted, so that [`write_scored_vcf`] warns of
+//! them (see [`unscored_warning`]).
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -31,8 +35,11 @@ use rust_htslib::bcf::index::{self, Type as IndexType};
 use rust_htslib::bcf::record::{GenotypeAllele, Numeric, Record};
 use rust_htslib::bcf::{Format, Header, IndexedReader, Read, Reader, Writer};
 
-use crate::alleles::Genotype;
-use crate::common::{PASS, PhaseTimer, Task, has_suffix, is_bgzf_path};
+use crate::alleles::{Genotype, variant_type_of};
+use crate::common::{
+    PASS, PhaseTimer, Task, UNSCORED_CONTIGS_NAMED, VariantType, bounded_list, counted, has_suffix,
+    is_bgzf_path,
+};
 use crate::labels::Label;
 use crate::policy::{CallKey, Decision};
 use crate::shards::{ReaderPool, contig_shards};
@@ -98,6 +105,9 @@ struct Applied {
     skipped_flip: usize,
     regenotype: usize,
     duplicates: usize,
+    /// The calls of the models' variant types on each contig no model scores, which are written
+    /// unchanged.
+    unscored: HashMap<String, usize>,
 }
 
 impl Applied {
@@ -109,7 +119,44 @@ impl Applied {
         self.skipped_flip += other.skipped_flip;
         self.regenotype += other.regenotype;
         self.duplicates += other.duplicates;
+        for (contig, n) in &other.unscored {
+            *self.unscored.entry(contig.clone()).or_default() += n;
+        }
     }
+}
+
+/// The warning of the calls left unscored because no model was trained on their contig, by
+/// contig (`unscored`), or `None` if there are none. It names the contigs with the most calls
+/// first (ties by name), at most [`UNSCORED_CONTIGS_NAMED`] of them, each with its number of
+/// calls, and says how many more there are.
+fn unscored_warning(unscored: &HashMap<String, usize>) -> Option<String> {
+    let total: usize = unscored.values().sum();
+    if total == 0 {
+        return None;
+    }
+    let mut by_count: Vec<(&String, &usize)> = unscored.iter().collect();
+    by_count.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+    let named: Vec<String> =
+        by_count.iter().map(|(contig, n)| format!("{contig} ({})", counted(**n, "call"))).collect();
+    Some(format!(
+        "left {} unscored on {} the models were not trained on: {}; the models score only the \
+         calls on the contigs of their training tables (see `extract --contigs` and \
+         `check-models --vcf`)",
+        counted(total, "call"),
+        counted(unscored.len(), "contig"),
+        bounded_list(&named, UNSCORED_CONTIGS_NAMED)
+    ))
+}
+
+/// What a scoring run's models score, for [`write_scored_vcf`] to count the calls it leaves
+/// unscored because no model was trained on their contig. The default scores nothing, so every
+/// call without a decision on a contig without one is counted.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScoredCalls<'a> {
+    /// The models' contigs (those of their training tables, the same for every model).
+    pub contigs: &'a [String],
+    /// The models' variant types.
+    pub variant_types: &'a [VariantType],
 }
 
 /// Writes a copy of the VCF with the decisions applied (see the module docs).
@@ -124,6 +171,8 @@ impl Applied {
 ///   tabix-indexed VCF, anything else plain-text VCF (with a warning unless it ends in `.vcf`);
 ///   suffixes match in any case.
 /// * `decisions` - the decisions by call (see [`crate::policy::decide_calls`]).
+/// * `scored` - what the models score: the calls of their variant types on other contigs than
+///   theirs are counted while writing, and [`unscored_warning`] warns of them.
 /// * `threads` - the threads in all, the calling thread's included: the parallel write's rayon
 ///   pool (see [`write_sharded`]), or the calling thread and htslib's workers for reading and
 ///   writing (see [`htslib_workers`]) and indexing.
@@ -139,6 +188,7 @@ pub fn write_scored_vcf(
     vcf: &Path,
     output: &Path,
     decisions: HashMap<CallKey, Decision>,
+    scored: ScoredCalls<'_>,
     threads: NonZeroUsize,
     protected_beds: &[crate::io::FileIdentity],
 ) -> Result<()> {
@@ -186,7 +236,7 @@ pub fn write_scored_vcf(
         }
     });
     timer.lap_in("writing the VCF", "scanning the input");
-    let index = DecisionIndex::new(&decisions);
+    let index = DecisionIndex::new(&decisions, scored);
     timer.lap_in("writing the VCF", "indexing the decisions");
     let (applied, n_applied) = match sharded {
         Some(contigs) => write_sharded(vcf, output, &index, &contigs, protected_beds, &mut timer)?,
@@ -231,8 +281,18 @@ pub fn write_scored_vcf(
     if applied.skipped_flip > 0 {
         warn!("skipped {} flips of calls not 0/1 or 1/1", applied.skipped_flip);
     }
+    if let Some(message) = unscored_warning(&applied.unscored) {
+        warn!("{message}");
+    }
+    let n_unscored: usize = applied.unscored.values().sum();
+    // Only a run that left calls unscored adds to the summary line.
+    let unscored = if n_unscored > 0 {
+        format!(", {} left unscored", counted(n_unscored, "call"))
+    } else {
+        String::new()
+    };
     info!(
-        "Wrote {}: {} calls dropped, {} promoted, {} flipped, {} re-genotyped",
+        "Wrote {}: {} calls dropped, {} promoted, {} flipped, {} re-genotyped{unscored}",
         output.display(),
         applied.drop,
         applied.promote,
@@ -257,34 +317,88 @@ fn scored_header(input: &HeaderView) -> Header {
 
 /// The decisions by call key, and the positions of the decided calls by contig, so that records
 /// without a decision (most records of a gVCF-derived VCF, or of contigs no model scores) are
-/// passed over without building their key.
+/// passed over without building their key. Every contig the models score has an entry, empty when
+/// it has no decision, so that a contig without one is a contig no model scores.
 struct DecisionIndex<'a> {
     by_key: &'a HashMap<CallKey, Decision>,
     positions: HashMap<&'a str, HashSet<u64>>,
+    /// The variant types the models score, to count the calls left unscored.
+    variant_types: &'a [VariantType],
+}
+
+/// Where a record is, for [`DecisionIndex::locate`].
+enum Located<'r> {
+    /// A decision may have its key: one has its contig and position.
+    MayHaveDecision,
+    /// On a contig the models score, with no decision at its position.
+    NoDecision,
+    /// On this contig, which no model scores.
+    UnscoredContig(std::borrow::Cow<'r, str>),
 }
 
 impl<'a> DecisionIndex<'a> {
-    fn new(by_key: &'a HashMap<CallKey, Decision>) -> Self {
-        let mut positions: HashMap<&str, HashSet<u64>> = HashMap::new();
+    /// The index of `by_key`, decisions on the contigs of `scored` (as every decision is: a
+    /// decision on another contig counts that contig as scored).
+    fn new(by_key: &'a HashMap<CallKey, Decision>, scored: ScoredCalls<'a>) -> Self {
+        let mut positions: HashMap<&str, HashSet<u64>> =
+            scored.contigs.iter().map(|contig| (contig.as_str(), HashSet::new())).collect();
         for key in by_key.keys() {
             positions.entry(key.0.as_str()).or_default().insert(key.1);
         }
-        DecisionIndex { by_key, positions }
+        DecisionIndex { by_key, positions, variant_types: scored.variant_types }
     }
 
-    /// False if no decision has the record's contig and position (so none has its key). The
-    /// contig is read as [`record_key`] reads it, without allocating for a UTF-8 name.
-    fn may_have(&self, record: &Record) -> bool {
-        let header = record.header();
-        let name = record.rid().and_then(|rid| header.rid2name(rid).ok()).unwrap_or_default();
-        let chrom = String::from_utf8_lossy(name);
+    /// Whether a decision may have the record's key (one has its contig and position), and if
+    /// not, whether its contig is one the models score. The contig is read as [`record_key`]
+    /// reads it, without allocating for a UTF-8 name.
+    fn locate<'r>(&self, record: &'r Record) -> Located<'r> {
+        let chrom = record_contig(record);
         let pos = (record.pos() + 1) as u64;
-        self.positions.get(chrom.as_ref()).is_some_and(|positions| positions.contains(&pos))
+        match self.positions.get(chrom.as_ref()) {
+            Some(positions) if positions.contains(&pos) => Located::MayHaveDecision,
+            Some(_) => Located::NoDecision,
+            None => Located::UnscoredContig(chrom),
+        }
+    }
+
+    /// Counts a record on `chrom`, a contig no model scores, in `applied` if it is a call the
+    /// models would score on their contigs: a SNP or an indel (see [`variant_type_of`]) of a
+    /// variant type a model scores, not at POS 0 (which the feature table, read by region, never
+    /// has). Records repeating an earlier record's key are each counted.
+    fn count_unscored(
+        &self,
+        record: &Record,
+        chrom: std::borrow::Cow<'_, str>,
+        applied: &mut Applied,
+    ) {
+        if record.pos() < 0 {
+            return;
+        }
+        let alleles = record.alleles();
+        let Some((reference, alts)) = alleles.split_first() else { return };
+        if !variant_type_of(reference, alts).is_some_and(|kind| self.variant_types.contains(&kind))
+        {
+            return;
+        }
+        match applied.unscored.get_mut(chrom.as_ref()) {
+            Some(n) => *n += 1,
+            None => {
+                applied.unscored.insert(chrom.into_owned(), 1);
+            }
+        }
     }
 }
 
+/// A record's contig, as [`record_key`] reads it, borrowed when its name is UTF-8.
+fn record_contig(record: &Record) -> std::borrow::Cow<'_, str> {
+    let header = record.header();
+    let name = record.rid().and_then(|rid| header.rid2name(rid).ok()).unwrap_or_default();
+    String::from_utf8_lossy(name)
+}
+
 /// Applies the decisions to one record (read with the input header): the first record with a
-/// decision's key gets it, and later records with that key are counted as duplicates.
+/// decision's key gets it, and later records with that key are counted as duplicates. A call on a
+/// contig no model scores is counted as unscored.
 fn apply_decision(
     record: &mut Record,
     decisions: &DecisionIndex<'_>,
@@ -293,8 +407,13 @@ fn apply_decision(
     fields: &mut FieldReader,
     applied: &mut Applied,
 ) -> Result<()> {
-    if !decisions.may_have(record) {
-        return Ok(());
+    match decisions.locate(record) {
+        Located::MayHaveDecision => {}
+        Located::NoDecision => return Ok(()),
+        Located::UnscoredContig(chrom) => {
+            decisions.count_unscored(record, chrom, applied);
+            return Ok(());
+        }
     }
     let key = record_key(record);
     if applied_keys.contains(&key) {
@@ -1065,6 +1184,30 @@ mod tests {
 
     const THREADS: NonZeroUsize = NonZeroUsize::new(2).expect("2 is non-zero");
 
+    /// No calls left unscored, no warning; otherwise the contigs with the most calls are named
+    /// first (ties by name), at most ten, then how many more.
+    #[test]
+    fn the_unscored_warning_names_the_contigs_with_the_most_calls() {
+        assert_eq!(unscored_warning(&HashMap::new()), None);
+        let one: HashMap<String, usize> = [("chrX".to_string(), 1)].into_iter().collect();
+        let message = unscored_warning(&one).unwrap();
+        assert!(message.starts_with("left 1 call unscored on 1 contig the"), "{message}");
+        assert!(message.contains("trained on: chrX (1 call); "), "{message}");
+
+        let many: HashMap<String, usize> =
+            (1..=12).map(|i| (format!("chr{i}"), if i == 7 { 100 } else { 5 })).collect();
+        let message = unscored_warning(&many).unwrap();
+        assert!(message.starts_with("left 155 calls unscored on 12 contigs"), "{message}");
+        assert!(
+            message.contains(
+                ": chr7 (100 calls), chr1 (5 calls), chr10 (5 calls), chr11 (5 calls), chr12 (5 \
+                 calls), chr2 (5 calls), chr3 (5 calls), chr4 (5 calls), chr5 (5 calls), chr6 (5 \
+                 calls) and 2 more; "
+            ),
+            "{message}"
+        );
+    }
+
     #[rstest]
     #[case(0.5, 3)]
     #[case(0.99, 20)]
@@ -1159,9 +1302,10 @@ mod tests {
             decisions
         };
         let serial = dir.path().join("serial.vcf");
-        write_scored_vcf(&vcf, &serial, decisions(), THREADS, &[]).unwrap();
+        write_scored_vcf(&vcf, &serial, decisions(), ScoredCalls::default(), THREADS, &[]).unwrap();
         let sharded = dir.path().join("sharded.vcf.gz");
-        write_scored_vcf(&vcf, &sharded, decisions(), THREADS, &[]).unwrap();
+        write_scored_vcf(&vcf, &sharded, decisions(), ScoredCalls::default(), THREADS, &[])
+            .unwrap();
 
         let mut text = String::new();
         std::io::Read::read_to_string(
@@ -1208,7 +1352,7 @@ mod tests {
         decisions.insert(key(400, "GA", "G", PASS), regenotype);
         decisions.insert(key(999, "A", "T", PASS), genotype_decision([0.1, 0.8, 0.1, 0.0]));
         let output = dir.path().join("out.vcf.gz");
-        write_scored_vcf(&vcf, &output, decisions, THREADS, &[]).unwrap();
+        write_scored_vcf(&vcf, &output, decisions, ScoredCalls::default(), THREADS, &[]).unwrap();
         assert!(dir.path().join("out.vcf.gz.tbi").exists());
 
         let mut reader = VcfReader::from_path(&output).unwrap();
@@ -1301,16 +1445,46 @@ mod tests {
             ("index", None) => return,
             ("index", Some(index)) => {
                 std::os::unix::fs::symlink(&bed, index).unwrap();
-                write_scored_vcf(&vcf, &output, HashMap::new(), THREADS, &protected)
+                write_scored_vcf(
+                    &vcf,
+                    &output,
+                    HashMap::new(),
+                    ScoredCalls::default(),
+                    THREADS,
+                    &protected,
+                )
             }
             ("output", _) => {
                 std::os::unix::fs::symlink(&bed, &output).unwrap();
-                write_scored_vcf(&vcf, &output, HashMap::new(), THREADS, &protected)
+                write_scored_vcf(
+                    &vcf,
+                    &output,
+                    HashMap::new(),
+                    ScoredCalls::default(),
+                    THREADS,
+                    &protected,
+                )
             }
             _ => {
-                write_scored_vcf(&vcf, &output, HashMap::new(), THREADS, &protected).unwrap();
+                write_scored_vcf(
+                    &vcf,
+                    &output,
+                    HashMap::new(),
+                    ScoredCalls::default(),
+                    THREADS,
+                    &protected,
+                )
+                .unwrap();
                 let unprotected = dir.path().join(format!("unprotected.{name}"));
-                write_scored_vcf(&vcf, &unprotected, HashMap::new(), THREADS, &[]).unwrap();
+                write_scored_vcf(
+                    &vcf,
+                    &unprotected,
+                    HashMap::new(),
+                    ScoredCalls::default(),
+                    THREADS,
+                    &[],
+                )
+                .unwrap();
                 let count = |path: &Path| VcfReader::from_path(path).unwrap().records().count();
                 assert_eq!(count(&output), count(&unprotected));
                 assert!(count(&output) > 0);
@@ -1343,7 +1517,9 @@ mod tests {
             write_indexed_vcf(dir.path(), "in.vcf.gz", &vcf_header(&[FIELDS], &["S1"]), &lines);
         assert_eq!(writes_sharded(&vcf, name), sharded);
         let output = dir.path().join(name);
-        let error = write_scored_vcf(&vcf, &output, HashMap::new(), THREADS, &[]).unwrap_err();
+        let error =
+            write_scored_vcf(&vcf, &output, HashMap::new(), ScoredCalls::default(), THREADS, &[])
+                .unwrap_err();
         assert!(
             format!("{error:#}").contains(
                 "a FILTER of the record at chr1:200 is not declared with a ##FILTER line in the \
@@ -1363,7 +1539,8 @@ mod tests {
         let vcf =
             write_indexed_vcf(dir.path(), "in.vcf.gz", &vcf_header(&[FIELDS], &["S1"]), &lines);
         let output = dir.path().join(name);
-        write_scored_vcf(&vcf, &output, HashMap::new(), THREADS, &[]).unwrap();
+        write_scored_vcf(&vcf, &output, HashMap::new(), ScoredCalls::default(), THREADS, &[])
+            .unwrap();
         let filters: Vec<String> = VcfReader::from_path(&output)
             .unwrap()
             .records()
@@ -1388,9 +1565,15 @@ mod tests {
         let line = format!("chr1\t100\t.\tA\tC\t50\tPASS\t{info}\t{format}\t{sample}");
         let vcf =
             write_indexed_vcf(dir.path(), "in.vcf.gz", &vcf_header(&[FIELDS], &["S1"]), &[&line]);
-        let error =
-            write_scored_vcf(&vcf, &dir.path().join("out.bcf"), HashMap::new(), THREADS, &[])
-                .unwrap_err();
+        let error = write_scored_vcf(
+            &vcf,
+            &dir.path().join("out.bcf"),
+            HashMap::new(),
+            ScoredCalls::default(),
+            THREADS,
+            &[],
+        )
+        .unwrap_err();
         assert!(
             format!("{error:#}").contains(
                 "the record at chr1:100 has a FILTER, INFO or FORMAT tag not declared in the VCF \
@@ -1400,9 +1583,15 @@ mod tests {
         );
         // Read by region, the tag is not flagged, and was written under one of winnowr's names.
         assert!(writes_sharded(&vcf, "out.vcf.gz"));
-        let error =
-            write_scored_vcf(&vcf, &dir.path().join("out.vcf.gz"), HashMap::new(), THREADS, &[])
-                .unwrap_err();
+        let error = write_scored_vcf(
+            &vcf,
+            &dir.path().join("out.vcf.gz"),
+            HashMap::new(),
+            ScoredCalls::default(),
+            THREADS,
+            &[],
+        )
+        .unwrap_err();
         assert!(
             format!("{error:#}").contains(
                 "the record at chr1:100 has an INFO or FORMAT tag not declared in the VCF header"
@@ -1427,7 +1616,8 @@ mod tests {
         assert_eq!(scan.pos0, Some(vec!["chr1".to_string()]));
         assert!(!writes_sharded(&vcf, "out.vcf.gz"));
         let output = dir.path().join("out.vcf.gz");
-        write_scored_vcf(&vcf, &output, HashMap::new(), THREADS, &[]).unwrap();
+        write_scored_vcf(&vcf, &output, HashMap::new(), ScoredCalls::default(), THREADS, &[])
+            .unwrap();
         assert_eq!(positions(&output), [(0, -1), (0, 4), (1, 0)]);
         // Without them, nothing is found.
         let vcf = write_indexed_vcf(dir.path(), "none.vcf.gz", &header, &lines[1..]);
@@ -1450,7 +1640,8 @@ mod tests {
         assert_eq!(scan.pos0, Some(vec!["chr1".to_string()]));
         assert!(!writes_sharded(&vcf, "out.vcf.gz"));
         let output = dir.path().join("out.vcf.gz");
-        write_scored_vcf(&vcf, &output, HashMap::new(), THREADS, &[]).unwrap();
+        write_scored_vcf(&vcf, &output, HashMap::new(), ScoredCalls::default(), THREADS, &[])
+            .unwrap();
         assert_eq!(positions(&output), [(0, -1), (0, 4)]);
     }
 
@@ -1474,7 +1665,8 @@ mod tests {
         let expected = [(0, -1), (0, 4)];
         let write = |vcf: &Path| {
             let output = dir.path().join("out.vcf.gz");
-            write_scored_vcf(vcf, &output, HashMap::new(), THREADS, &[]).unwrap();
+            write_scored_vcf(vcf, &output, HashMap::new(), ScoredCalls::default(), THREADS, &[])
+                .unwrap();
             positions(&output)
         };
         // A BCF: no tabix index.
@@ -1555,7 +1747,8 @@ mod tests {
         index::build(&path, None, 1, IndexType::Tbx).unwrap();
         assert!(writes_sharded(&path, "out.vcf.gz"));
         let output = dir.path().join("out.vcf.gz");
-        write_scored_vcf(&path, &output, HashMap::new(), THREADS, &[]).unwrap();
+        write_scored_vcf(&path, &output, HashMap::new(), ScoredCalls::default(), THREADS, &[])
+            .unwrap();
         assert_eq!(positions(&output), [(0, 0), (0, 99)]);
         let mut reader = VcfReader::from_path(&output).unwrap();
         let record = reader.records().nth(1).unwrap().unwrap();
@@ -1604,7 +1797,9 @@ mod tests {
             _ => unreachable!(),
         };
         let error =
-            write_scored_vcf(&vcf, &output, HashMap::new(), THREADS, &[]).unwrap_err().to_string();
+            write_scored_vcf(&vcf, &output, HashMap::new(), ScoredCalls::default(), THREADS, &[])
+                .unwrap_err()
+                .to_string();
         assert!(error.contains("would mask the input VCF index"), "{error}");
         assert_eq!(std::fs::read(&vcf).unwrap(), original);
         assert_eq!(std::fs::read(&tbi).unwrap(), index);
@@ -1627,7 +1822,15 @@ mod tests {
         std::os::unix::fs::symlink(dir.path(), dir.path().join("alias")).unwrap();
         let selected = dir.path().join(if csi { "in.vcf.gz.csi" } else { "in.vcf.gz.tbi" });
         let before = std::fs::read(&selected).unwrap();
-        write_scored_vcf(&vcf, &dir.path().join(name), HashMap::new(), THREADS, &[]).unwrap();
+        write_scored_vcf(
+            &vcf,
+            &dir.path().join(name),
+            HashMap::new(),
+            ScoredCalls::default(),
+            THREADS,
+            &[],
+        )
+        .unwrap();
         assert_eq!(std::fs::read(&selected).unwrap(), before);
         let mut reader = crate::vcf::open_indexed(&vcf).unwrap();
         reader.fetch(0, 0, None).unwrap();
@@ -1654,7 +1857,8 @@ mod tests {
         } else {
             dir.path().join("in.vcf.gz.CSI")
         };
-        let result = write_scored_vcf(&vcf, &output, HashMap::new(), THREADS, &[]);
+        let result =
+            write_scored_vcf(&vcf, &output, HashMap::new(), ScoredCalls::default(), THREADS, &[]);
         if insensitive {
             let error = result.unwrap_err().to_string();
             assert!(error.contains("would mask the input VCF index"), "{error}");
@@ -1694,7 +1898,8 @@ mod tests {
                 panic!("unexpected permission probe error: {error}");
             }
         }
-        let result = write_scored_vcf(&vcf, &output, HashMap::new(), THREADS, &[]);
+        let result =
+            write_scored_vcf(&vcf, &output, HashMap::new(), ScoredCalls::default(), THREADS, &[]);
         std::fs::set_permissions(dir.path(), permissions).unwrap();
         result.unwrap();
         assert_eq!(VcfReader::from_path(&output).unwrap().records().count(), 5);
@@ -1709,7 +1914,8 @@ mod tests {
         let output = dir.path().join("alias/../in.vcf.gz.csi");
         let tbi = dir.path().join("in.vcf.gz.tbi");
         let before = std::fs::read(&tbi).unwrap();
-        write_scored_vcf(&vcf, &output, HashMap::new(), THREADS, &[]).unwrap();
+        write_scored_vcf(&vcf, &output, HashMap::new(), ScoredCalls::default(), THREADS, &[])
+            .unwrap();
         assert!(dir.path().join("one/in.vcf.gz.csi").exists());
         assert!(!dir.path().join("in.vcf.gz.csi").exists());
         assert_eq!(std::fs::read(&tbi).unwrap(), before);
@@ -1720,10 +1926,18 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let indexed = input(&dir);
         let plain = dir.path().join("plain.vcf");
-        write_scored_vcf(&indexed, &plain, HashMap::new(), THREADS, &[]).unwrap();
-        let before = std::fs::read(&plain).unwrap();
-        write_scored_vcf(&plain, &dir.path().join("plain.vcf.csi"), HashMap::new(), THREADS, &[])
+        write_scored_vcf(&indexed, &plain, HashMap::new(), ScoredCalls::default(), THREADS, &[])
             .unwrap();
+        let before = std::fs::read(&plain).unwrap();
+        write_scored_vcf(
+            &plain,
+            &dir.path().join("plain.vcf.csi"),
+            HashMap::new(),
+            ScoredCalls::default(),
+            THREADS,
+            &[],
+        )
+        .unwrap();
         assert_eq!(std::fs::read(&plain).unwrap(), before);
     }
 
@@ -1754,20 +1968,25 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let vcf = input(&dir);
         let message =
-            write_scored_vcf(&vcf, &vcf, HashMap::new(), THREADS, &[]).unwrap_err().to_string();
+            write_scored_vcf(&vcf, &vcf, HashMap::new(), ScoredCalls::default(), THREADS, &[])
+                .unwrap_err()
+                .to_string();
         assert!(message.ends_with("is the input VCF; write to another path"), "{message}");
         // So is a hard link to it, which has another canonical path.
         let linked = dir.path().join("linked.vcf.gz");
         std::fs::hard_link(&vcf, &linked).unwrap();
         let message =
-            write_scored_vcf(&vcf, &linked, HashMap::new(), THREADS, &[]).unwrap_err().to_string();
+            write_scored_vcf(&vcf, &linked, HashMap::new(), ScoredCalls::default(), THREADS, &[])
+                .unwrap_err()
+                .to_string();
         assert!(message.ends_with("is the input VCF; write to another path"), "{message}");
         // Plain-text and BCF outputs are written too.
         let plain = dir.path().join("out.vcf");
-        write_scored_vcf(&vcf, &plain, HashMap::new(), THREADS, &[]).unwrap();
+        write_scored_vcf(&vcf, &plain, HashMap::new(), ScoredCalls::default(), THREADS, &[])
+            .unwrap();
         assert!(std::fs::read_to_string(&plain).unwrap().contains("##FILTER=<ID=WinnowrDrop"));
         let bcf = dir.path().join("out.bcf");
-        write_scored_vcf(&vcf, &bcf, HashMap::new(), THREADS, &[]).unwrap();
+        write_scored_vcf(&vcf, &bcf, HashMap::new(), ScoredCalls::default(), THREADS, &[]).unwrap();
         assert!(dir.path().join("out.bcf.csi").exists());
         // Nor is the index written beside the output the input's index (a .tbi beside bgzipped
         // VCF, a .csi beside BCF), through a link to it.
@@ -1776,9 +1995,16 @@ mod tests {
         for (output, sidecar) in [("s.vcf.gz", "s.vcf.gz.tbi"), ("s.bcf", "s.bcf.csi")] {
             std::os::unix::fs::symlink(&index, dir.path().join(sidecar)).unwrap();
             let output = dir.path().join(output);
-            let message = write_scored_vcf(&vcf, &output, HashMap::new(), THREADS, &[])
-                .unwrap_err()
-                .to_string();
+            let message = write_scored_vcf(
+                &vcf,
+                &output,
+                HashMap::new(),
+                ScoredCalls::default(),
+                THREADS,
+                &[],
+            )
+            .unwrap_err()
+            .to_string();
             assert!(
                 message.ends_with("is the input VCF index; write to another path"),
                 "{message}"
@@ -1792,7 +2018,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let vcf = input(&dir);
         let bcf = dir.path().join("input.bcf");
-        write_scored_vcf(&vcf, &bcf, HashMap::new(), THREADS, &[]).unwrap();
+        write_scored_vcf(&vcf, &bcf, HashMap::new(), ScoredCalls::default(), THREADS, &[]).unwrap();
         let csi = dir.path().join("input.bcf.csi");
         let before = std::fs::read(&csi).unwrap();
         for name in ["input.bcf.tbi", "input.tbi"] {
@@ -1801,13 +2027,16 @@ mod tests {
             let output = dir.path().join(format!("{name}.vcf.gz"));
             let sidecar = scored_vcf_index(&output).unwrap();
             std::os::unix::fs::symlink(&unused, sidecar).unwrap();
-            write_scored_vcf(&bcf, &output, HashMap::new(), THREADS, &[]).unwrap();
+            write_scored_vcf(&bcf, &output, HashMap::new(), ScoredCalls::default(), THREADS, &[])
+                .unwrap();
             assert!(crate::vcf::has_index(&output));
         }
         let output = dir.path().join("protected.vcf.gz");
         std::os::unix::fs::symlink(&csi, scored_vcf_index(&output).unwrap()).unwrap();
         let error =
-            write_scored_vcf(&bcf, &output, HashMap::new(), THREADS, &[]).unwrap_err().to_string();
+            write_scored_vcf(&bcf, &output, HashMap::new(), ScoredCalls::default(), THREADS, &[])
+                .unwrap_err()
+                .to_string();
         assert!(error.ends_with("is the input VCF index; write to another path"), "{error}");
         assert_eq!(std::fs::read(&csi).unwrap(), before);
     }
@@ -1832,7 +2061,9 @@ mod tests {
             std::os::unix::fs::symlink(name, &sidecar).unwrap();
         }
         let error =
-            write_scored_vcf(&vcf, &output, HashMap::new(), THREADS, &[]).unwrap_err().to_string();
+            write_scored_vcf(&vcf, &output, HashMap::new(), ScoredCalls::default(), THREADS, &[])
+                .unwrap_err()
+                .to_string();
         assert!(error.ends_with("is the input scored VCF; write to another path"), "{error}");
         assert_eq!(std::fs::read(&output).unwrap(), before);
         assert_eq!(std::fs::read(&sidecar).unwrap(), before);
@@ -1846,12 +2077,20 @@ mod tests {
             let output = dir.path().join(name);
             let sidecar = scored_vcf_index(&output).unwrap();
             std::os::unix::fs::symlink(name, &sidecar).unwrap();
-            let result = write_scored_vcf(&vcf, &output, HashMap::new(), THREADS, &[]);
+            let result = write_scored_vcf(
+                &vcf,
+                &output,
+                HashMap::new(),
+                ScoredCalls::default(),
+                THREADS,
+                &[],
+            );
             assert!(result.is_err(), "index overwrote {name}");
             let mut reader = rust_htslib::bcf::Reader::from_path(&output).unwrap();
             assert!(reader.records().next().unwrap().is_ok());
             std::fs::remove_file(sidecar).unwrap();
-            write_scored_vcf(&vcf, &output, HashMap::new(), THREADS, &[]).unwrap();
+            write_scored_vcf(&vcf, &output, HashMap::new(), ScoredCalls::default(), THREADS, &[])
+                .unwrap();
             assert!(scored_vcf_index(&output).unwrap().exists());
         }
     }
