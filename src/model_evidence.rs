@@ -13,7 +13,7 @@ use log::info;
 
 use crate::alignment_provenance::{AlignmentProvenance, AlignmentTags};
 use crate::common::PhaseTimer;
-use crate::evidence::{Evidence, EvidenceTables, read_tables_checked};
+use crate::evidence::{Evidence, EvidenceInput, EvidenceTables, read_tables_checked};
 use crate::model::{ModelInfo, Predicting, WinnowrModel};
 use crate::pileup::{PileupOptions, PileupTables, measure_pileup};
 use crate::pileup_features::add_pileup_features;
@@ -230,24 +230,31 @@ pub fn models_options<E: ModelEvidence>(
     Ok(options)
 }
 
-/// Reads the evidence `tables` given to `score` for the models that use the evidence, checking
-/// they were measured as each model needs (`None` if none is given or no model uses it).
+/// Reads the evidence `tables` given to `score` (each opened once, see
+/// [`crate::io::TableInput`]) for the models that use the evidence, checking they were measured
+/// as each model needs (`None` if none is given or no model uses it). `check` is given each
+/// table's path, its preflight provenance and the provenance read with its rows (see
+/// [`read_tables_checked`]).
 ///
 /// # Errors
 ///
 /// Returns an error if a table cannot be read, or its settings differ from a model's.
 pub fn read_for_models<E: ModelEvidence>(
-    tables: &[PathBuf],
+    tables: Vec<EvidenceInput>,
     models: &[WinnowrModel],
     paths: &[PathBuf],
     tags: Option<&AlignmentTags>,
-    check: impl FnMut(&Path, Option<&AlignmentProvenance>) -> Result<()>,
+    check: impl FnMut(
+        &Path,
+        Option<&Option<AlignmentProvenance>>,
+        Option<&AlignmentProvenance>,
+    ) -> Result<()>,
 ) -> Result<Option<EvidenceTables<E>>> {
     if tables.is_empty() || models.iter().all(|model| E::of_model(&model.info).is_none()) {
         return Ok(None);
     }
-    let read = read_tables_checked::<E>(tables, tags, check)?;
-    let source = format!("--{} {}", E::NAME, tables[0].display());
+    let source = format!("--{} {}", E::NAME, tables[0].path().display());
+    let read = read_tables_checked::<E>(tables.into_iter().map(Ok), tags, check)?;
     for (path, model) in paths.iter().zip(models) {
         if let Some(trained) = E::of_model(&model.info) {
             check_options(read.options, &source, trained, path)?;
@@ -908,12 +915,16 @@ mod tests {
         assert!(message.starts_with("models use pileup features; pass --pileup"), "{message}");
         assert!(message.ends_with("a.json, c.json"), "{message}");
         // No tables, or no model using them: nothing is read.
+        let unchecked = |_: &Path, _: Option<&Option<_>>, _: Option<&_>| Ok(());
         assert_eq!(
-            read_for_models::<PileupOptions>(&[], &models, &paths, None, |_, _| Ok(())).unwrap(),
+            read_for_models::<PileupOptions>(Vec::new(), &models, &paths, None, unchecked).unwrap(),
             None
         );
+        // A table no model uses is not read: this one does not even exist.
+        let dir = tempfile::tempdir().unwrap();
+        let unused = vec![EvidenceInput::open(&dir.path().join("missing.tsv")).unwrap()];
         assert_eq!(
-            read_for_models::<PileupOptions>(&tables, &models[1..2], &paths, None, |_, _| Ok(()))
+            read_for_models::<PileupOptions>(unused, &models[1..2], &paths, None, unchecked)
                 .unwrap(),
             None
         );

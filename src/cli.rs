@@ -18,6 +18,7 @@ use crate::alignment_provenance::{
     merge, resolve_reads, training_provenance,
 };
 use crate::common::{AUTOSOMES, PhaseTimer, Task, VariantType, repeated};
+use crate::evidence::EvidenceInput;
 #[cfg(test)]
 use crate::evidence::read_tables;
 use crate::evidence::read_tables_with_tags;
@@ -2987,35 +2988,57 @@ fn check_output_not_resolved_inputs(
         }
     }
     let beds = regions.iter().map(|bed| ("region BED", bed.path.as_path()));
-    let tables = strlen
+    crate::scoring::check_output_not_input(output, beds.chain(named_tables(strlen, pileup)))
+}
+
+/// The `--strlen` and `--pileup` tables given by name, each with what it is, for pathname alias
+/// checks: exactly `-` is standard input, not a file in the working directory (its identity, if
+/// it is a regular file, is checked once its rows are read), while a named path such as `./-` is
+/// kept.
+fn named_tables<'a>(
+    strlen: &'a [PathBuf],
+    pileup: &'a [PathBuf],
+) -> impl Iterator<Item = (&'a str, &'a Path)> + Clone {
+    strlen
         .iter()
         .map(|table| ("strlen table", table.as_path()))
-        .chain(pileup.iter().map(|table| ("pileup table", table.as_path())));
-    crate::scoring::check_output_not_input(output, beds.chain(tables))
+        .chain(pileup.iter().map(|table| ("pileup table", table.as_path())))
+        .filter(|(_, table)| !crate::io::is_stdin(table))
 }
 
-/// Effective provenance observed per regular evidence file during scoring preflight, by the
-/// file's path as given (not its display text, which can be lossy).
-type AlignmentSnapshots = Vec<(PathBuf, Option<AlignmentProvenance>)>;
-
-/// The preflight snapshot of `path`, if it was observed as a regular file.
-fn snapshot_of<'a>(
-    checked: &'a [(PathBuf, Option<AlignmentProvenance>)],
-    path: &Path,
-) -> Option<&'a Option<AlignmentProvenance>> {
-    checked.iter().find(|(checked, _)| checked == path).map(|(_, alignment)| alignment)
+/// Effective provenance that scoring preflight read from each regular provenance-only table
+/// (given, but read by no model for its rows), by group, with the table's path as given (not its
+/// display text, which can be lossy). Required tables keep theirs in their [`EvidenceInput`].
+#[derive(Debug, Default)]
+struct AlignmentSnapshots {
+    /// Of the `--strlen` tables.
+    strlen: Vec<(PathBuf, Option<AlignmentProvenance>)>,
+    /// Of the `--pileup` tables.
+    pileup: Vec<(PathBuf, Option<AlignmentProvenance>)>,
+    /// The identities of the regular files the snapshots were read from, which stay valid
+    /// whatever their paths name later.
+    identities: Vec<crate::io::FileIdentity>,
 }
 
-/// Enforces observed snapshots exactly. A source without one (a stream) is not compared here:
-/// the final resolution of the evidence actually loaded (with the retained provenance-only
-/// inputs) finds any disagreement, rather than a comparison with stale preflight provenance.
+impl AlignmentSnapshots {
+    /// The tables observed.
+    fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.strlen.iter().chain(&self.pileup).map(|(path, _)| path.as_path())
+    }
+}
+
+/// Checks the provenance read with a table's rows against what preflight read from it
+/// (`preflight`). Both are read through the same handle, from its start, so they differ only if
+/// the file was rewritten in place in between. A source preflight did not read (a stream) is not
+/// compared here: the final resolution of the evidence actually loaded (with the retained
+/// provenance-only inputs) finds any disagreement.
 fn check_loaded_alignment(
     path: &Path,
+    preflight: Option<&Option<AlignmentProvenance>>,
     alignment: Option<&AlignmentProvenance>,
-    checked: &[(PathBuf, Option<AlignmentProvenance>)],
     strict: bool,
 ) -> Result<()> {
-    let Some(expected) = snapshot_of(checked, path) else { return Ok(()) };
+    let Some(expected) = preflight else { return Ok(()) };
     if alignment != expected.as_ref() {
         let message = format!(
             "{} has changed alignment provenance since scoring preflight; the loaded evidence is not the evidence checked against the models",
@@ -3029,16 +3052,56 @@ fn check_loaded_alignment(
     Ok(())
 }
 
-/// Whether a required evidence file was skipped by scoring preflight (it was not a regular file
-/// then), so its one row read may still establish the reads' provenance. Decided from the
-/// recorded observation, not the path's current type, which a replacement can change.
-fn required_alignment_pending(
-    required: &[(&[PathBuf], bool)],
-    checked: &[(PathBuf, Option<AlignmentProvenance>)],
-) -> bool {
-    required.iter().any(|&(paths, required)| {
-        required && paths.iter().any(|path| snapshot_of(checked, path).is_none())
-    })
+/// The `--strlen` and `--pileup` tables a model reads rows from, each opened once (see
+/// [`crate::io::TableInput`]), so that their preflight provenance and their rows come from the
+/// same source. A group no model reads rows from is empty: its tables are at most inspected for
+/// provenance, and never read for rows.
+#[derive(Debug, Default)]
+struct RequiredEvidence {
+    /// The `--strlen` tables, if a model uses repeat-length features.
+    strlen: Vec<EvidenceInput>,
+    /// The `--pileup` tables, if a model uses pileup features.
+    pileup: Vec<EvidenceInput>,
+}
+
+impl RequiredEvidence {
+    /// Opens the `--strlen` tables if `strlen`, and the `--pileup` tables if `pileup` (see
+    /// [`EvidenceInput::open`]): streams are not opened until their rows are read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a regular table cannot be opened or fails its checks.
+    fn open(args: &ScoreArgs, strlen: bool, pileup: bool) -> Result<Self> {
+        let tables =
+            usize::from(strlen) * args.strlen.len() + usize::from(pileup) * args.pileup.len();
+        // Every table stays open until its rows are read, besides what else scoring opens.
+        crate::io::raise_open_file_limit(
+            u64::try_from(tables).unwrap_or(u64::MAX).saturating_add(256),
+        );
+        let open = |paths: &[PathBuf], required: bool| -> Result<Vec<EvidenceInput>> {
+            if !required {
+                return Ok(Vec::new());
+            }
+            paths.iter().map(|path| EvidenceInput::open(path)).collect()
+        };
+        let opened =
+            open(&args.strlen, strlen).and_then(|strlen| Ok((strlen, open(&args.pileup, pileup)?)));
+        match opened {
+            Ok((strlen, pileup)) => Ok(Self { strlen, pileup }),
+            Err(error) if crate::io::is_too_many_open_files(&error) => Err(error.context(format!(
+                "score keeps the {tables} --strlen and --pileup tables the models read open until \
+                 their rows are read: raise the open-file limit (ulimit -n) or merge the shards"
+            ))),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Whether preflight read no provenance from a required table (a stream), so that its one
+    /// row read may still establish the reads' provenance. Decided from what preflight read, not
+    /// the path's current type, which a replacement can change.
+    fn alignment_pending(&self) -> bool {
+        self.strlen.iter().chain(&self.pileup).any(|input| input.preflight().is_none())
+    }
 }
 
 /// Whether `problem` compares the reads' alignment provenance (rather than the models' alone):
@@ -3144,20 +3207,19 @@ fn score_with<F: FnOnce()>(
     let checks_provenance = infos.iter().any(|info| info.alignment.is_some());
     let tags = args.provenance.alignment_tags.tags()?;
     let evidence_tags = if checks_provenance { tags.as_ref() } else { Some(&AlignmentTags::None) };
-    let required =
-        RequiredTables { strlen: !needs_strlen.is_empty(), pileup: !needs_pileup.is_empty() };
+    // Each table a model reads rows from is opened once, here: preflight reads its provenance,
+    // and later its rows, through that handle (a stream is opened only for its row read).
+    let mut evidence =
+        RequiredEvidence::open(args, !needs_strlen.is_empty(), !needs_pileup.is_empty())?;
     let (checked_reads, checked_tables) = if checks_provenance {
-        score_reads_alignment(args, required)?
+        score_reads_alignment(args, &mut evidence)?
     } else {
         // Required rows still load, but legacy models need no provenance parsing or agreement.
-        (ReadsAlignment::default(), Vec::new())
+        (ReadsAlignment::default(), AlignmentSnapshots::default())
     };
     let pending_alignment = checks_provenance
         && !matches!(evidence_tags, Some(AlignmentTags::None))
-        && required_alignment_pending(
-            &[(args.strlen.as_slice(), required.strlen), (args.pileup.as_slice(), required.pileup)],
-            &checked_tables,
-        );
+        && evidence.alignment_pending();
     let reads = &checked_reads;
     timer.lap("reading the VCF summary and the reads' alignment provenance");
     // Every problem of the model set is reported at once (see `winnowr check-models`). The
@@ -3248,24 +3310,38 @@ fn score_with<F: FnOnce()>(
     let strlen_options = models_options::<StrlenOptions>(&infos, &args.models)?;
     let expected_alignment =
         alignment_expectation(&checked_reads, tags.as_ref(), args.provenance.strict_provenance);
-    let check = |path: &Path, actual: Option<&AlignmentProvenance>| {
-        check_loaded_alignment(path, actual, &checked_tables, args.provenance.strict_provenance)
+    let check = |path: &Path,
+                 preflight: Option<&Option<AlignmentProvenance>>,
+                 actual: Option<&AlignmentProvenance>| {
+        check_loaded_alignment(path, preflight, actual, args.provenance.strict_provenance)
     };
-    let strlen = read_for_models::<StrlenOptions>(
-        &args.strlen,
-        &models,
-        &args.models,
-        evidence_tags,
-        check,
-    )?;
+    // The regular tables opened, by identity (those read for provenance only too): the output
+    // must not be one of them, even if its path has been replaced since it was opened.
+    let mut table_identities: Vec<crate::io::FileIdentity> = evidence
+        .strlen
+        .iter()
+        .chain(&evidence.pileup)
+        .filter_map(EvidenceInput::identity)
+        .chain(checked_tables.identities.iter().copied())
+        .collect();
+    let RequiredEvidence { strlen, pileup } = evidence;
+    let strlen =
+        read_for_models::<StrlenOptions>(strlen, &models, &args.models, evidence_tags, check)?;
     let pileup_options = models_options::<PileupOptions>(&infos, &args.models)?;
-    let pileup = read_for_models::<PileupOptions>(
-        &args.pileup,
-        &models,
-        &args.models,
-        evidence_tags,
-        check,
-    )?;
+    let pileup =
+        read_for_models::<PileupOptions>(pileup, &models, &args.models, evidence_tags, check)?;
+    // And those that supplied the rows, which include a table not opened until its rows were read
+    // (e.g. a shard published after preflight) that was a regular file by then.
+    // Sorted and deduplicated once, rather than each searched for (thousands of shards would
+    // make that quadratic).
+    for loaded in [strlen.as_ref().map(|t| &t.identities), pileup.as_ref().map(|t| &t.identities)]
+        .into_iter()
+        .flatten()
+    {
+        table_identities.extend(loaded);
+    }
+    table_identities.sort_unstable();
+    table_identities.dedup();
     timer.lap("reading the repeat-length and pileup tables");
     // The region BEDs are read after the evidence, as one producer may feed an evidence stream
     // before a BED stream: reading the BEDs first would wait on it forever.
@@ -3431,7 +3507,7 @@ fn score_with<F: FnOnce()>(
             .chain(files.iter().map(|file| ("model", file.resolved.as_path())))
             .chain(header.map(|path| ("alignment header", path)))
             .chain(protected_beds.iter().map(|path| ("region BED", path.as_path())))
-            .chain(checked_tables.iter().map(|(path, _)| ("provenance table", path.as_path())));
+            .chain(checked_tables.paths().map(|path| ("provenance table", path)));
         crate::scoring::check_output_not_input(output, consumed)?;
         for metadata in &model_metadata {
             crate::scoring::check_output_not_loaded_input(output, "model", metadata)?;
@@ -3441,11 +3517,14 @@ fn score_with<F: FnOnce()>(
             prospective_beds.iter().map(|path| ("region BED", path.as_path())),
         )?;
         check_output_not_bed_identities(output, &bed_identities)?;
+        check_output_not_identities(output, &table_identities, "evidence table")?;
     }
     let variant_types: Vec<VariantType> =
         models.iter().map(|model| model.info.variant_type).collect();
     let scored = ScoredCalls { contigs: &contigs, variant_types: &variant_types };
-    write_scored_vcf(&args.vcf, &args.output, decisions, scored, threads, &bed_identities)?;
+    // The writer checks the handle it truncates against every consumed regular input.
+    let protected = [bed_identities, table_identities].concat();
+    write_scored_vcf(&args.vcf, &args.output, decisions, scored, threads, &protected)?;
     timer.lap_total("writing the VCF");
     Ok(())
 }
@@ -3555,8 +3634,24 @@ fn check_output_not_bed_identities(
     output: &Path,
     identities: &[crate::io::FileIdentity],
 ) -> Result<()> {
-    if identities.iter().any(|identity| identity.matches_path(output)) {
-        bail!("the output {} is the input region BED; write to another path", output.display());
+    check_output_not_identities(output, identities, "region BED")
+}
+
+/// Checks that `output` is not one of the regular files consumed (`identities`, of inputs that
+/// are `what`), whatever their paths name now.
+///
+/// # Errors
+///
+/// Returns an error if `output` currently names one of them.
+fn check_output_not_identities(
+    output: &Path,
+    identities: &[crate::io::FileIdentity],
+    what: &str,
+) -> Result<()> {
+    // The output's identity is read once, however many inputs it is compared with.
+    if crate::io::FileIdentity::of_path(output).is_some_and(|current| identities.contains(&current))
+    {
+        bail!("the output {} is the input {what}; write to another path", output.display());
     }
     Ok(())
 }
@@ -3580,56 +3675,47 @@ fn check_no_output_is_input<'a, I: IntoIterator<Item = (&'a str, &'a Path)>>(
 }
 
 /// How the reads `score` scores were aligned (see [`reads_alignment`]): from the header of
-/// --alignments and what the --strlen and --pileup tables record (read before the tables are, see
-/// [`crate::evidence::read_alignment`]). Missing-source warnings wait for the final resolution of
-/// loaded rows and retained provenance-only inputs.
-///
-/// The snapshots of `required` tables, whose rows are read later with their provenance, may
-/// disagree without `--strict-provenance`: their conflict is left to the merge of the tables as
-/// loaded (see [`loaded_score_alignment`]).
+/// --alignments and what the --strlen and --pileup tables record. The required tables
+/// (`evidence`) are inspected through the handles their rows are read from (see
+/// [`EvidenceInput::observe`]); the others, for provenance only, are opened once each if they are
+/// regular files (see [`crate::evidence::observe_alignment_with_identity`]), and the identities
+/// of those files are kept to protect them from the output. Missing-source warnings wait for the
+/// final resolution of loaded rows and retained provenance-only inputs.
 ///
 /// # Errors
 ///
 /// Returns an error if the tags are malformed, the header or a table cannot be read, or the
-/// sources record different provenance (other than required tables' snapshots, unless strict).
+/// sources record different provenance.
 fn score_reads_alignment(
     args: &ScoreArgs,
-    required: RequiredTables,
+    evidence: &mut RequiredEvidence,
 ) -> Result<(ReadsAlignment, AlignmentSnapshots)> {
-    score_reads_alignment_with(args, required, crate::evidence::observe_alignment_with_tags)
+    score_reads_alignment_with(args, evidence, crate::evidence::observe_alignment_with_identity)
 }
 
-/// Whether the `--strlen` and the `--pileup` tables are required (read for their rows): a
-/// required table's provenance is read again with its rows.
-#[derive(Debug, Clone, Copy, Default)]
-struct RequiredTables {
-    /// Whether the `--strlen` tables are.
-    strlen: bool,
-    /// Whether the `--pileup` tables are.
-    pileup: bool,
-}
-
-/// Scoring preflight with a supplied observer, allowing tests to replace a path after the initial
-/// classification but before the same-handle observation.
+/// Scoring preflight, observing the tables of a group no model reads rows from with
+/// `observe_unused` (which also gives the identity of the regular file observed, if any), so
+/// tests can supply their observations.
 fn score_reads_alignment_with<F>(
     args: &ScoreArgs,
-    required: RequiredTables,
-    mut observe: F,
+    evidence: &mut RequiredEvidence,
+    mut observe_unused: F,
 ) -> Result<(ReadsAlignment, AlignmentSnapshots)>
 where
-    F: FnMut(&Path, Option<&AlignmentTags>) -> Result<crate::evidence::AlignmentObservation>,
+    F: FnMut(
+        &Path,
+        Option<&AlignmentTags>,
+    )
+        -> Result<(crate::evidence::AlignmentObservation, Option<crate::io::FileIdentity>)>,
 {
     let tags = args.provenance.alignment_tags.tags()?;
+    let mut snapshots = AlignmentSnapshots::default();
     if matches!(tags, Some(AlignmentTags::None)) {
-        return Ok((reads_alignment(tags.as_ref(), None, Vec::new())?, Vec::new()));
+        return Ok((reads_alignment(tags.as_ref(), None, Vec::new())?, snapshots));
     }
     // Provenance can consume inputs no model uses for features. Header-only inspection reads
     // neither alignment indexes nor the reference, and skips non-regular evidence tables.
-    let tables = args
-        .strlen
-        .iter()
-        .map(|path| ("strlen table", path.as_path()))
-        .chain(args.pileup.iter().map(|path| ("pileup table", path.as_path())))
+    let tables = named_tables(&args.strlen, &args.pileup)
         .filter(|(_, path)| crate::io::is_regular_file(path));
     let inputs =
         args.alignments.as_deref().map(|path| ("alignments", path)).into_iter().chain(tables);
@@ -3637,107 +3723,74 @@ where
     for output in std::iter::once(args.output.as_path()).chain(index.as_deref()) {
         crate::scoring::check_output_not_input(output, inputs.clone())?;
     }
-    let mut checked = Vec::new();
-    // Each group's provenance (individual shards if they conflict), and whether it is required.
-    let mut groups: Vec<(String, Option<AlignmentProvenance>, bool)> = Vec::new();
-    for (option, paths, required) in
-        [("--strlen", &args.strlen, required.strlen), ("--pileup", &args.pileup, required.pileup)]
-    {
-        let snapshot_start = checked.len();
+    // Each group's provenance.
+    let mut groups: Vec<(String, Option<AlignmentProvenance>)> = Vec::new();
+    let mut identities = Vec::new();
+    for (option, paths, required, snapshots) in [
+        ("--strlen", &args.strlen, &mut evidence.strlen, &mut snapshots.strlen),
+        ("--pileup", &args.pileup, &mut evidence.pileup, &mut snapshots.pileup),
+    ] {
+        let provenance_only = required.is_empty();
+        let mut observed = Vec::new();
+        if provenance_only {
+            for path in paths {
+                let (observation, identity) = observe_unused(path, tags.as_ref())?;
+                observed.push((path.as_path(), observation, identity));
+            }
+        } else {
+            for input in required.iter_mut() {
+                let observation = input.observe(tags.as_ref())?;
+                observed.push((input.path(), observation, None));
+            }
+        }
         let mut sources: Vec<(String, LazySource<'_>)> = Vec::new();
-        for path in paths {
-            let observation = observe(path, tags.as_ref())?;
-            let name = path.display().to_string();
-            let alignment = match observation {
-                crate::evidence::AlignmentObservation::Regular(alignment) => {
-                    // Classification can race publication of a regular file. Protect every input
-                    // actually observed, including provenance-only evidence, before retaining it.
-                    for output in std::iter::once(args.output.as_path()).chain(index.as_deref()) {
-                        crate::scoring::check_output_not_input(output, [(option, path.as_path())])?;
-                    }
-                    checked.push((path.clone(), alignment.clone()));
-                    alignment
-                }
-                crate::evidence::AlignmentObservation::Skipped => continue,
+        for (path, observation, identity) in observed {
+            let crate::evidence::AlignmentObservation::Regular(alignment) = observation else {
+                continue;
             };
+            // Classification can race publication of a regular file. Protect every input
+            // actually observed, including provenance-only evidence, before retaining it.
+            for output in std::iter::once(args.output.as_path()).chain(index.as_deref()) {
+                crate::scoring::check_output_not_input(output, [(option, path)])?;
+            }
+            let name = path.display().to_string();
+            if provenance_only {
+                snapshots.push((path.to_path_buf(), alignment.clone()));
+                identities.extend(identity);
+            }
             sources.push((name, Box::new(move || Ok(alignment))));
         }
         if !sources.is_empty() {
-            // Rows can acquire provenance before loading; missing-source warnings belong to the
-            // final merge, but conflicts between known sources must still fail preflight, except
-            // between required tables without --strict-provenance: their rows' declarations
-            // replace these snapshots (e.g. of a shard replaced between two observations), and
-            // the merge of the tables loaded rejects shards that still disagree.
-            let alignment =
-                match crate::alignment_provenance::resolve_reads_quiet(None, None, sources) {
-                    Ok(resolved) => resolved.provenance,
-                    Err(error) if required && !args.provenance.strict_provenance => {
-                        info!(
-                            "The {option} tables record different alignment provenance at \
-                             startup ({error:#}); they are compared again as loaded"
-                        );
-                        // Keep every shard for startup comparisons with provenance-only groups.
-                        groups.extend(checked[snapshot_start..].iter().map(|(path, alignment)| {
-                            (path.display().to_string(), alignment.clone(), required)
-                        }));
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
-            groups.push((format!("the {option} tables"), alignment, required));
+            // Missing-source warnings belong to the final merge (a required stream may still
+            // supply provenance), but conflicts between known sources fail preflight: the rows
+            // of a required table are read through the handle inspected, so their provenance
+            // cannot differ.
+            let resolved = crate::alignment_provenance::resolve_reads_quiet(None, None, sources)?;
+            groups.push((format!("the {option} tables"), resolved.provenance));
         }
     }
-    let sources = |required: Option<bool>| -> Vec<(String, LazySource<'_>)> {
-        groups
-            .iter()
-            .filter(|(_, _, group_required)| required.is_none_or(|r| r == *group_required))
-            .map(|(name, alignment, _)| {
-                let alignment = alignment.clone();
-                (name.clone(), Box::new(move || Ok(alignment)) as LazySource<'_>)
-            })
-            .collect()
-    };
+    let sources: Vec<(String, LazySource<'_>)> = groups
+        .into_iter()
+        .map(|(name, alignment)| (name, Box::new(move || Ok(alignment)) as LazySource<'_>))
+        .collect();
     let reads = if args.alignments.is_some() {
         // --alignments conflicts with evidence tables: retain the header's warnings and errors.
-        reads_alignment(tags.as_ref(), args.alignments.as_deref(), sources(None))?
+        reads_alignment(tags.as_ref(), args.alignments.as_deref(), sources)?
     } else {
-        let resolve = |sources| {
-            crate::alignment_provenance::resolve_reads_quiet(tags.as_ref(), None, sources)
-        };
-        match resolve(sources(None)) {
-            Ok(reads) => reads,
-            // As within a group: required groups that disagree only with each other are left to
-            // the tables loaded, which replace their snapshots. A conflict with a provenance-only
-            // group still fails preflight.
-            Err(error)
-                if !args.provenance.strict_provenance
-                    && groups.iter().filter(|(_, _, required)| *required).count() > 1 =>
-            {
-                for (name, alignment, _) in groups.iter().filter(|(_, _, required)| *required) {
-                    let alignment = alignment.clone();
-                    let mut with_others = sources(Some(false));
-                    with_others.push((name.clone(), Box::new(move || Ok(alignment))));
-                    resolve(with_others)?;
-                }
-                info!(
-                    "The required tables record different alignment provenance at \
-                     startup ({error:#}); they are compared again as loaded"
-                );
-                resolve(sources(Some(false)))?
-            }
-            Err(error) => return Err(error),
-        }
+        crate::alignment_provenance::resolve_reads_quiet(tags.as_ref(), None, sources)?
     };
-    Ok((reads, checked))
+    snapshots.identities = identities;
+    Ok((reads, snapshots))
 }
 
-/// Resolves the provenance of the evidence actually loaded, retaining preflight-only sources.
-/// Required tables replace their snapshots, even when a non-strict snapshot check warned. The
-/// alignment header is not reopened: its raw snapshot remains the measurement expectation.
+/// Resolves the provenance of the evidence actually loaded, retaining preflight-only sources:
+/// the provenance of each group of required tables is that of the tables loaded (which, for a
+/// stream, preflight could not read), and of each other group that of its preflight snapshots.
+/// The alignment header is not reopened: its raw snapshot remains the measurement expectation.
 fn loaded_score_alignment(
     args: &ScoreArgs,
     checked_reads: &ReadsAlignment,
-    checked_tables: &[(PathBuf, Option<AlignmentProvenance>)],
+    snapshots: &AlignmentSnapshots,
     strlen: Option<&StrlenTables>,
     pileup: Option<&PileupTables>,
 ) -> Result<ReadsAlignment> {
@@ -3747,27 +3800,22 @@ fn loaded_score_alignment(
     }
     let tags = args.provenance.alignment_tags.tags()?;
     let mut tables: Vec<(String, LazySource<'_>)> = Vec::new();
-    for (option, paths, loaded) in [
-        ("--strlen", &args.strlen, strlen.map(|table| &table.alignment)),
-        ("--pileup", &args.pileup, pileup.map(|table| &table.alignment)),
+    for (option, loaded, snapshots) in [
+        ("--strlen", strlen.map(|table| &table.alignment), &snapshots.strlen),
+        ("--pileup", pileup.map(|table| &table.alignment), &snapshots.pileup),
     ] {
-        if paths.is_empty() {
-            continue;
-        }
         let alignment = match loaded {
             Some(alignment) => alignment.clone(),
+            None if snapshots.is_empty() => continue,
             None => {
-                let sources: Vec<(String, LazySource<'_>)> = paths
+                let sources: Vec<(String, LazySource<'_>)> = snapshots
                     .iter()
-                    .filter_map(|path| {
-                        let alignment = snapshot_of(checked_tables, path)?.clone();
+                    .map(|(path, alignment)| {
+                        let alignment = alignment.clone();
                         let name = path.display().to_string();
-                        Some((name, Box::new(move || Ok(alignment)) as LazySource<'_>))
+                        (name, Box::new(move || Ok(alignment)) as LazySource<'_>)
                     })
                     .collect();
-                if sources.is_empty() {
-                    continue;
-                }
                 resolve_reads(None, None, sources)?.provenance
             }
         };
@@ -6463,7 +6511,7 @@ mod tests {
                     else {
                         panic!("not score")
                     };
-                    Ok(score_reads_alignment(&args, RequiredTables::default())?.0.provenance)
+                    Ok(score_reads_alignment(&args, &mut RequiredEvidence::default())?.0.provenance)
                 } else {
                     let output = setup.path("overridden.parquet");
                     let (vcf, happy, reads) =
@@ -6580,7 +6628,7 @@ mod tests {
             #[case] strict: bool,
             #[case] accepted: bool,
         ) {
-            use crate::evidence::{AlignmentObservation, observe_alignment_with_tags, write_table};
+            use crate::evidence::write_table;
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("evidence.tsv");
             let tags = AlignmentTags::parse(&tags.into_iter().collect::<Vec<_>>()).unwrap();
@@ -6594,11 +6642,10 @@ mod tests {
                 .unwrap();
             };
             write(before);
-            // The snapshot as scoring takes it: only of a table observed as a regular file.
-            let checked = match observe_alignment_with_tags(&path, tags.as_ref()).unwrap() {
-                AlignmentObservation::Regular(alignment) => vec![(path.clone(), alignment)],
-                AlignmentObservation::Skipped => Vec::new(),
-            };
+            // The snapshot as scoring takes it, through the handle its rows are read from.
+            let mut input = EvidenceInput::open(&path).unwrap();
+            input.observe(tags.as_ref()).unwrap();
+            // Rewritten in place: the one change the retained handle can see.
             write(after);
             let model = crate::testing::separable_model_of(
                 Task::Genotype,
@@ -6606,69 +6653,55 @@ mod tests {
                 "pu_alt_mqhigh",
             );
             let result = read_for_models::<PileupOptions>(
-                std::slice::from_ref(&path),
+                vec![input],
                 &[model],
                 &[PathBuf::from("model.json")],
                 tags.as_ref(),
-                |path, actual| check_loaded_alignment(path, actual, &checked, strict),
+                |path, preflight, actual| check_loaded_alignment(path, preflight, actual, strict),
             );
             assert_eq!(result.is_ok(), accepted, "{result:?}");
         }
 
         #[test]
         fn pr38_a_stream_is_not_compared_with_preflight_provenance() {
-            let checked = vec![(
-                PathBuf::from("regular.tsv"),
-                Some(crate::testing::bwa_provenance("primary")),
-            )];
+            let primary = Some(crate::testing::bwa_provenance("primary"));
             let streamed = crate::testing::bwa_provenance("keep-alt");
             // The final resolution of the loaded evidence compares the stream instead.
-            check_loaded_alignment(Path::new("evidence.fifo"), Some(&streamed), &checked, true)
+            check_loaded_alignment(Path::new("evidence.fifo"), None, Some(&streamed), true)
                 .unwrap();
-            let error =
-                check_loaded_alignment(Path::new("regular.tsv"), Some(&streamed), &checked, true)
-                    .unwrap_err()
-                    .to_string();
+            let error = check_loaded_alignment(
+                Path::new("regular.tsv"),
+                Some(&primary),
+                Some(&streamed),
+                true,
+            )
+            .unwrap_err()
+            .to_string();
             assert!(error.contains("changed alignment provenance since scoring preflight"));
         }
 
-        /// Paths that display alike (a non-UTF-8 byte and a literal replacement character) keep
-        /// their own snapshots.
-        #[cfg(unix)]
+        /// Deferral follows what preflight read: a table it did not read (here, a path that did
+        /// not exist when it was classified) stays pending even once its path is a regular file,
+        /// and one it read never becomes pending.
         #[test]
-        fn pr38_snapshots_are_keyed_by_native_path() {
-            use std::os::unix::ffi::OsStrExt as _;
-            let lossy = PathBuf::from(std::ffi::OsStr::from_bytes(b"evidence-\xff.tsv"));
-            let literal = PathBuf::from("evidence-\u{fffd}.tsv");
-            assert_eq!(lossy.display().to_string(), literal.display().to_string());
-            let (primary, keep_alt) = (
-                crate::testing::bwa_provenance("primary"),
-                crate::testing::bwa_provenance("keep-alt"),
-            );
-            let checked = vec![(literal.clone(), Some(primary)), (lossy.clone(), Some(keep_alt))];
-            let keep_alt = checked[1].1.as_ref();
-            check_loaded_alignment(&lossy, keep_alt, &checked, true).unwrap();
-            assert!(check_loaded_alignment(&literal, keep_alt, &checked, true).is_err());
-            // Only the other path was observed, so this one's read may still establish provenance.
-            let lossy = std::slice::from_ref(&lossy);
-            assert!(required_alignment_pending(&[(lossy, true)], &checked[..1]));
-        }
-
-        /// Strict deferral follows what preflight observed: a skipped stream stays pending even if
-        /// its path is now a regular file, and an observed file never becomes pending.
-        #[test]
-        fn pr38_strict_deferral_uses_the_preflight_observation() {
+        fn pr38_alignment_pending_uses_the_preflight_observation() {
             let dir = tempfile::tempdir().unwrap();
-            let replaced = dir.path().join("replaced.tsv");
-            std::fs::write(&replaced, "").unwrap();
             let observed = dir.path().join("observed.tsv");
-            let checked = vec![(observed.clone(), None)];
-            let (replaced, observed) =
-                (std::slice::from_ref(&replaced), std::slice::from_ref(&observed));
-            assert!(required_alignment_pending(&[(replaced, true)], &checked));
-            assert!(!required_alignment_pending(&[(replaced, false)], &checked));
-            assert!(!required_alignment_pending(&[(observed, true)], &checked));
-            assert!(required_alignment_pending(&[(observed, true), (replaced, true)], &checked));
+            std::fs::write(&observed, scoring_pileup_text(None)).unwrap();
+            let replaced = dir.path().join("replaced.tsv");
+            let mut evidence = RequiredEvidence {
+                strlen: Vec::new(),
+                pileup: vec![EvidenceInput::open(&observed).unwrap()],
+            };
+            evidence.pileup[0].observe(None).unwrap();
+            assert!(!evidence.alignment_pending());
+            evidence.pileup.push(EvidenceInput::open(&replaced).unwrap());
+            std::fs::write(&replaced, scoring_pileup_text(None)).unwrap();
+            assert_eq!(
+                evidence.pileup[1].observe(None).unwrap(),
+                crate::evidence::AlignmentObservation::Skipped
+            );
+            assert!(evidence.alignment_pending());
         }
 
         /// A real pileup-feature model and VCF for exercising the complete scoring flow.
@@ -6995,7 +7028,7 @@ mod tests {
         }
 
         #[test]
-        fn scoring_loaded_regular_provenance_replaces_its_snapshot() {
+        fn scoring_reports_regular_provenance_rewritten_in_place() {
             let dir = tempfile::tempdir().unwrap();
             let path = |name: &str| dir.path().join(name).display().to_string();
             scoring_evidence_inputs(dir.path(), Some(crate::testing::bwa_provenance("keep-alt")));
@@ -7009,8 +7042,9 @@ mod tests {
                 scoring_pileup_text(Some(&crate::testing::bwa_provenance("keep-alt")));
             let fifo = path("evidence.fifo");
             assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
-            // The group redirection opens the FIFO first: replacing the regular file therefore
-            // cannot happen until scoring has finished preflight and starts its required row read.
+            // The group redirection opens the FIFO first: rewriting the regular file (in place,
+            // so its retained handle sees the new contents) therefore cannot happen until scoring
+            // has finished preflight and starts its required row read.
             let mut processes = crate::testing::TestProcesses::default();
             processes.spawn(std::process::Command::new("sh").args([
                 "-c",
@@ -7046,13 +7080,13 @@ mod tests {
             assert!(changed("regular.tsv"), "{logs:?}");
             assert!(!changed("evidence.fifo"), "{logs:?}");
             // The stream agrees with the evidence actually loaded: it is not compared with the
-            // replaced table's stale preflight provenance.
+            // rewritten table's stale preflight provenance.
             assert!(
                 !logs.iter().any(|message| message.contains("disagrees with the other reads")),
                 "{logs:?}"
             );
             // Without --strict-provenance, the reads are compared with the models once, on the
-            // evidence loaded: no mismatch from the replaced table's preflight snapshot.
+            // evidence loaded: no mismatch from the rewritten table's preflight snapshot.
             assert!(
                 !logs.iter().any(|message| message.contains("were not aligned as")),
                 "{logs:?}"
@@ -7062,6 +7096,331 @@ mod tests {
                     && message.contains("alt-project=keep-alt")),
                 "{logs:?}"
             );
+        }
+
+        /// The rows and provenance of a required table come from the file opened for it, though
+        /// its path is replaced (by renaming another file over it) after it is opened and before
+        /// preflight reads its provenance, and again before its rows are read: preflight, the
+        /// per-file check and the final resolution all see the one file.
+        #[rstest]
+        fn scoring_reads_rows_and_provenance_from_the_retained_table(
+            #[values(false, true)] strict: bool,
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let table = dir.path().join("pileup.tsv");
+            let primary = crate::testing::bwa_provenance("primary");
+            let keep_alt = crate::testing::bwa_provenance("keep-alt");
+            std::fs::write(&table, scoring_pileup_text(Some(&primary))).unwrap();
+            let replace = |chrom: &str| {
+                let staged = dir.path().join("staged.tsv");
+                let text = scoring_pileup_text(Some(&keep_alt)).replace("chr1\t", chrom);
+                std::fs::write(&staged, text).unwrap();
+                std::fs::rename(&staged, &table).unwrap();
+            };
+            let mut arguments = vec!["score", "--vcf", "v", "--models", "m", "-o", "o", "--pileup"];
+            arguments.push(table.to_str().unwrap());
+            if strict {
+                arguments.push("--strict-provenance");
+            }
+            let Command::Score(args) = parse(&arguments).unwrap().command else {
+                panic!("not score")
+            };
+            let mut evidence = RequiredEvidence::open(&args, false, true).unwrap();
+            replace("chr2\t");
+            let (reads, checked) = score_reads_alignment(&args, &mut evidence).unwrap();
+            assert_eq!(reads.provenance.as_ref(), Some(&primary));
+            assert!(!evidence.alignment_pending());
+            replace("chr3\t");
+            let model = crate::testing::separable_model_of(
+                Task::Genotype,
+                VariantType::Snp,
+                "pu_alt_mqhigh",
+            );
+            let (pileup, logs) = captured_logs::capture(|| {
+                read_for_models::<PileupOptions>(
+                    evidence.pileup,
+                    &[model],
+                    &[PathBuf::from("model.json")],
+                    None,
+                    |path, preflight, actual| {
+                        check_loaded_alignment(path, preflight, actual, strict)
+                    },
+                )
+                .unwrap()
+                .unwrap()
+            });
+            assert!(!logs.iter().any(|(_, text)| text.contains("changed")), "{logs:?}");
+            assert_eq!(pileup.alignment.as_ref(), Some(&primary));
+            let chroms: Vec<&str> = pileup.rows.iter().map(|row| row.chrom.as_str()).collect();
+            assert_eq!(chroms, ["chr1"]);
+            let loaded = loaded_score_alignment(&args, &reads, &checked, None, Some(&pileup));
+            assert_eq!(loaded.unwrap().provenance, Some(primary));
+        }
+
+        /// The output is checked against the regular tables read by the identity of the file
+        /// opened, not only by path: once a table's path names another file, an output that is a
+        /// hard link to the table read is still rejected.
+        #[cfg(unix)]
+        #[test]
+        fn scoring_protects_the_tables_read_by_identity() {
+            let dir = tempfile::tempdir().unwrap();
+            let table = dir.path().join("pileup.tsv");
+            std::fs::write(&table, scoring_pileup_text(None)).unwrap();
+            let arguments = ["score", "--vcf", "v", "--models", "m", "-o", "o", "--pileup"];
+            let arguments = [&arguments[..], &[table.to_str().unwrap()]].concat();
+            let Command::Score(args) = parse(&arguments).unwrap().command else {
+                panic!("not score")
+            };
+            let evidence = RequiredEvidence::open(&args, false, true).unwrap();
+            let identities: Vec<crate::io::FileIdentity> =
+                evidence.pileup.iter().filter_map(EvidenceInput::identity).collect();
+            assert_eq!(identities.len(), 1);
+            let (moved, output) = (dir.path().join("moved.tsv"), dir.path().join("scored.vcf.gz"));
+            std::fs::rename(&table, &moved).unwrap();
+            std::fs::write(&table, "another file\n").unwrap();
+            std::fs::hard_link(&moved, &output).unwrap();
+            let error = check_output_not_identities(&output, &identities, "evidence table")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.ends_with("is the input evidence table; write to another path"),
+                "{error}"
+            );
+            // The handle-level guard of the writer rejects it too, before truncating it.
+            assert!(crate::io::create_output(&output, &identities).is_err());
+            assert_eq!(std::fs::read_to_string(&moved).unwrap(), scoring_pileup_text(None));
+        }
+
+        /// A table absent at preflight, so not opened until its rows are read, that is a regular
+        /// file by then is protected by the identity of the handle its rows were read from: once
+        /// its path names another file, an output that is a hard link to it is still rejected.
+        #[cfg(unix)]
+        #[test]
+        fn scoring_protects_a_table_opened_only_for_its_rows_by_identity() {
+            let dir = tempfile::tempdir().unwrap();
+            let table = dir.path().join("pileup.tsv");
+            let arguments = ["score", "--vcf", "v", "--models", "m", "-o", "o", "--pileup"];
+            let arguments = [&arguments[..], &[table.to_str().unwrap()]].concat();
+            let Command::Score(args) = parse(&arguments).unwrap().command else {
+                panic!("not score")
+            };
+            let evidence = RequiredEvidence::open(&args, false, true).unwrap();
+            assert!(evidence.pileup.iter().all(|input| input.identity().is_none()));
+            std::fs::write(&table, scoring_pileup_text(None)).unwrap();
+            let model = crate::testing::separable_model_of(
+                Task::Genotype,
+                VariantType::Snp,
+                "pu_alt_mqhigh",
+            );
+            let pileup = read_for_models::<PileupOptions>(
+                evidence.pileup,
+                &[model],
+                &[PathBuf::from("model.json")],
+                None,
+                |_, _, _| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(pileup.identities.len(), 1);
+            let (moved, output) = (dir.path().join("moved.tsv"), dir.path().join("scored.vcf.gz"));
+            std::fs::rename(&table, &moved).unwrap();
+            std::fs::write(&table, "another file\n").unwrap();
+            std::fs::hard_link(&moved, &output).unwrap();
+            let error = check_output_not_identities(&output, &pileup.identities, "evidence table")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.ends_with("is the input evidence table; write to another path"),
+                "{error}"
+            );
+            assert!(crate::io::create_output(&output, &pileup.identities).is_err());
+            assert_eq!(std::fs::read_to_string(&moved).unwrap(), scoring_pileup_text(None));
+        }
+
+        /// Exactly `-` (standard input) is left out of the pathname alias checks, as it names no
+        /// file in the working directory; a named path such as `./-`, and other tables, are kept.
+        #[test]
+        fn pathname_alias_checks_leave_out_exactly_dash() {
+            let strlen = [PathBuf::from("-"), PathBuf::from("a.strlen")];
+            let pileup = [PathBuf::from("./-"), PathBuf::from("-")];
+            let named: Vec<(&str, &Path)> = named_tables(&strlen, &pileup).collect();
+            assert_eq!(
+                named,
+                [("strlen table", Path::new("a.strlen")), ("pileup table", Path::new("./-"))]
+            );
+        }
+
+        /// A provenance-only table (no model reads its rows) is protected by the identity of the
+        /// handle its provenance was read through: once its path names another file, an output
+        /// that is a hard link to it is still rejected.
+        #[cfg(unix)]
+        #[test]
+        fn scoring_protects_a_provenance_only_table_by_identity() {
+            let dir = tempfile::tempdir().unwrap();
+            let table = dir.path().join("pileup.tsv");
+            let text = scoring_pileup_text(Some(&crate::testing::bwa_provenance("primary")));
+            std::fs::write(&table, &text).unwrap();
+            let arguments = ["score", "--vcf", "v", "--models", "m", "-o", "o", "--pileup"];
+            let arguments = [&arguments[..], &[table.to_str().unwrap()]].concat();
+            let Command::Score(args) = parse(&arguments).unwrap().command else {
+                panic!("not score")
+            };
+            let mut evidence = RequiredEvidence::open(&args, false, false).unwrap();
+            let (_, checked) = score_reads_alignment(&args, &mut evidence).unwrap();
+            assert_eq!(checked.pileup.len(), 1);
+            assert_eq!(checked.identities.len(), 1);
+            let (moved, output) = (dir.path().join("moved.tsv"), dir.path().join("scored.vcf.gz"));
+            std::fs::rename(&table, &moved).unwrap();
+            std::fs::write(&table, "another file\n").unwrap();
+            std::fs::hard_link(&moved, &output).unwrap();
+            let error = check_output_not_identities(&output, &checked.identities, "evidence table")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.ends_with("is the input evidence table; write to another path"),
+                "{error}"
+            );
+            assert!(crate::io::create_output(&output, &checked.identities).is_err());
+            assert_eq!(std::fs::read_to_string(&moved).unwrap(), text);
+        }
+
+        /// A streamed table's BGZF end-of-file block is looked for as it is read: a BGZF stream
+        /// whose producer stopped before it is read with a warning that it may be truncated, and
+        /// a complete one, or plain or (concatenated) gzip, which has no such block, without. The
+        /// reader and writer are separate processes under one deadline, so a missed read fails,
+        /// not hangs.
+        #[cfg(unix)]
+        #[rstest]
+        fn streamed_tables_without_the_bgzf_eof_block_are_read_with_a_warning(
+            #[values("plain", "gzip", "concatenated", "bgzf", "truncated")] format: &str,
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let fifo = dir.path().join("table.tsv");
+            assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+            let mut processes = crate::testing::TestProcesses::default();
+            for role in ["reader", "writer"] {
+                let envs = [
+                    ("WINNOWR_EOF_ROLE", std::ffi::OsStr::new(role)),
+                    ("WINNOWR_EOF_FIFO", fifo.as_os_str()),
+                    ("WINNOWR_EOF_FORMAT", std::ffi::OsStr::new(format)),
+                ];
+                // A log each: the two run at once.
+                let log = dir.path().join(format!("{role}.log"));
+                processes.spawn_test(
+                    "cli::tests::end_to_end::streamed_table_eof_child",
+                    envs,
+                    &log,
+                );
+            }
+            processes.wait_for_success(std::time::Duration::from_secs(10));
+        }
+
+        /// Child of [`streamed_tables_without_the_bgzf_eof_block_are_read_with_a_warning`]: one
+        /// end of its FIFO. The reader captures its own warnings.
+        #[cfg(unix)]
+        #[test]
+        fn streamed_table_eof_child() {
+            use std::io::Read as _;
+            let Some(role) = std::env::var_os("WINNOWR_EOF_ROLE") else { return };
+            let fifo = PathBuf::from(std::env::var_os("WINNOWR_EOF_FIFO").unwrap());
+            let format = std::env::var("WINNOWR_EOF_FORMAT").unwrap();
+            let text = b"a\nb\n";
+            if role == "writer" {
+                let bytes = match format.as_str() {
+                    "truncated" => {
+                        let bytes = crate::testing::encoded_table("bgzf", text);
+                        bytes.strip_suffix(&crate::io::BGZF_EOF).unwrap().to_vec()
+                    }
+                    format => crate::testing::encoded_table(format, text),
+                };
+                std::fs::write(&fifo, bytes).unwrap();
+            } else {
+                let input = crate::io::TableInput::open(&fifo).unwrap();
+                let (rows, logs) = captured_logs::capture(|| {
+                    let (mut reader, identity) = input.into_reader_with_identity().unwrap();
+                    assert_eq!(identity, None);
+                    let mut rows = Vec::new();
+                    reader.read_to_end(&mut rows).unwrap();
+                    rows
+                });
+                assert_eq!(rows, text);
+                let warned = logs.iter().any(|(level, text)| {
+                    *level == log::Level::Warn && text.contains("no BGZF end-of-file block")
+                });
+                assert_eq!(warned, format == "truncated", "{logs:?}");
+            }
+            crate::testing::child_body_ran();
+        }
+
+        /// A required one-shot FIFO with a single producer is scored, whatever the compression
+        /// of the evidence it streams: preflight leaves it unopened, and its one row read takes
+        /// all of it (the producer succeeds only if it is read to the end).
+        #[rstest]
+        fn scoring_reads_one_shot_fifos_of_every_compression(
+            #[values("plain", "gzip", "concatenated", "bgzf")] format: &str,
+            #[values(false, true)] strict: bool,
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = |name: &str| dir.path().join(name).display().to_string();
+            let primary = crate::testing::bwa_provenance("primary");
+            scoring_evidence_inputs(dir.path(), Some(primary.clone()));
+            // A row first that no call needs, so the row of the scored call is in the stream's
+            // last member, whatever its compression.
+            let text = scoring_pileup_text(Some(&primary)).replace(
+                "chr1\t1000\t",
+                "chr1\t999\tA\tC\t9\t9\t9\t9\t9\t9\t9\t9\t9\t9\nchr1\t1000\t",
+            );
+            let without_last: String = text
+                .lines()
+                .filter(|line| !line.starts_with("chr1\t1000\t"))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            let source = path("source.bin");
+            std::fs::write(&source, crate::testing::encoded_table(format, text.as_bytes()))
+                .unwrap();
+            let fifo = path("evidence.fifo");
+            assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+            let mut processes = crate::testing::TestProcesses::default();
+            processes.spawn(std::process::Command::new("sh").args([
+                "-c",
+                "cat \"$1\" > \"$2\"",
+                "fifo-producer",
+                &source,
+                &fifo,
+            ]));
+            let (vcf, model, output) =
+                (path("default.vcf.gz"), path("model.winnowr.json"), path("scored.vcf.gz"));
+            let mut args =
+                vec!["score", "--vcf", &vcf, "--models", &model, "-o", &output, "--pileup", &fifo];
+            if strict {
+                args.push("--strict-provenance");
+            }
+            let (result, logs) = run_fifo_score(&args, &mut processes);
+            result.unwrap();
+            assert!(
+                logs.iter().any(|message| message.contains("comparable alignment tags match")),
+                "{logs:?}"
+            );
+            // The calls are scored as from the same table on a regular file; without its last
+            // row, no call would have pileup evidence at all: the stream was read to its end.
+            let records = |output: &str| -> Vec<String> {
+                read_gzip(Path::new(output))
+                    .lines()
+                    .filter(|line| !line.starts_with('#'))
+                    .map(str::to_string)
+                    .collect()
+            };
+            let regular = |name: &str, text: &str| -> Result<Vec<String>> {
+                let table = path(&format!("{name}.tsv"));
+                let output = path(&format!("{name}.vcf.gz"));
+                std::fs::write(&table, text).unwrap();
+                let args = ["score", "--vcf", &vcf, "--models", &model, "-o", &output];
+                try_run(&[&args[..], &["--pileup", &table]].concat())?;
+                Ok(records(&output))
+            };
+            assert_eq!(records(&output), regular("regular", &text).unwrap());
+            let error = format!("{:#}", regular("without-last", &without_last).unwrap_err());
+            assert!(error.contains("has a row in the pileup tables"), "{error}");
         }
 
         #[test]
@@ -7107,13 +7466,13 @@ mod tests {
             );
         }
 
-        /// Required regular shards that disagree as loaded fail scoring, strict or not: without
-        /// --strict-provenance their preflight conflict is deferred to the loaded tables, which
-        /// still reject it.
+        /// Required regular shards that disagree fail scoring at preflight, strict or not: their
+        /// rows are read through the handles preflight inspected, so loading them cannot resolve
+        /// the conflict.
         #[rstest]
         #[case::strict(true)]
-        #[case::deferred(false)]
-        fn review_disagreeing_required_shards_fail_once_loaded(#[case] strict: bool) {
+        #[case::default(false)]
+        fn review_disagreeing_required_shards_fail_at_preflight(#[case] strict: bool) {
             let dir = tempfile::tempdir().unwrap();
             let path = |name: &str| dir.path().join(name).display().to_string();
             scoring_evidence_inputs(dir.path(), Some(crate::testing::bwa_provenance("primary")));
@@ -7129,14 +7488,46 @@ mod tests {
             if strict {
                 args.push("--strict-provenance");
             }
-            let (result, logs) = captured_logs::capture(|| run_command(&args));
-            let error = format!("{:#}", result.unwrap_err());
+            let error = format!("{:#}", run_command(&args).unwrap_err());
             assert!(error.contains("were aligned differently"), "{error}");
             assert!(error.contains("alt-project"), "{error}");
             assert!(!Path::new(&output).exists());
-            // Without --strict-provenance, scoring defers the conflict of its required shards.
-            let deferred = logs.iter().any(|(_, text)| text.contains("compared again as loaded"));
-            assert_eq!(deferred, !strict, "{logs:?}");
+            // The conflict is found by preflight itself, before any rows are read.
+            let Command::Score(args) = parse(&args).unwrap().command else { panic!("not score") };
+            let mut evidence = RequiredEvidence::open(&args, false, true).unwrap();
+            let error = format!("{:#}", score_reads_alignment(&args, &mut evidence).unwrap_err());
+            assert!(error.contains("were aligned differently"), "{error}");
+        }
+
+        /// Required `--strlen` and `--pileup` tables that disagree, or a required table that
+        /// disagrees with a provenance-only one, fail preflight, strict or not.
+        #[rstest]
+        fn review_required_conflicts_across_groups_fail_at_preflight(
+            #[values(true, false)] pileup_required: bool,
+            #[values(true, false)] strict: bool,
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let strlen = dir.path().join("s.tsv");
+            let pileup = dir.path().join("p.tsv");
+            let primary = crate::testing::bwa_provenance("primary");
+            let keep_alt = crate::testing::bwa_provenance("keep-alt");
+            std::fs::write(&strlen, scoring_pileup_text(Some(&primary))).unwrap();
+            std::fs::write(&pileup, scoring_pileup_text(Some(&keep_alt))).unwrap();
+            let mut arguments = vec!["score", "--vcf", "v", "--models", "m", "-o", "o"];
+            arguments.extend(["--strlen", strlen.to_str().unwrap()]);
+            arguments.extend(["--pileup", pileup.to_str().unwrap()]);
+            if strict {
+                arguments.push("--strict-provenance");
+            }
+            let Command::Score(args) = parse(&arguments).unwrap().command else {
+                panic!("not score")
+            };
+            let mut evidence = RequiredEvidence::open(&args, true, pileup_required).unwrap();
+            let error = format!("{:#}", score_reads_alignment(&args, &mut evidence).unwrap_err());
+            assert!(
+                error.contains("aligned differently") && error.contains("alt-project"),
+                "{error}"
+            );
         }
 
         /// Without a comparison against preflight provenance, a stream that disagrees with an
@@ -7594,17 +7985,20 @@ mod tests {
             else {
                 panic!("not score")
             };
-            let ((reads, checked), preflight) = captured_logs::capture(|| {
-                score_reads_alignment(&args, RequiredTables::default()).unwrap()
-            });
+            let mut evidence = RequiredEvidence::open(&args, false, true).unwrap();
+            let ((reads, checked), preflight) =
+                captured_logs::capture(|| score_reads_alignment(&args, &mut evidence).unwrap());
             if gains_declaration {
+                // Rewritten in place, so the retained handle reads the declaration.
                 write(&missing, Some(&alignment));
             }
             let (loaded, final_logs) = captured_logs::capture(|| {
                 let pileup = crate::evidence::read_tables_checked::<PileupOptions>(
-                    &args.pileup,
+                    evidence.pileup.into_iter().map(Ok),
                     None,
-                    |path, actual| check_loaded_alignment(path, actual, &checked, false),
+                    |path, preflight, actual| {
+                        check_loaded_alignment(path, preflight, actual, false)
+                    },
                 )
                 .unwrap();
                 loaded_score_alignment(&args, &reads, &checked, None, Some(&pileup)).unwrap()
@@ -7657,9 +8051,9 @@ mod tests {
                 panic!("not score")
             };
             let ((reads, checked), preflight) = captured_logs::capture(|| {
-                score_reads_alignment_with(&args, RequiredTables::default(), |path, _| {
+                score_reads_alignment_with(&args, &mut RequiredEvidence::default(), |path, _| {
                     let unknown = (path == Path::new("required.pileup")) == required_unknown;
-                    Ok(AlignmentObservation::Regular((!unknown).then(|| alignment.clone())))
+                    Ok((AlignmentObservation::Regular((!unknown).then(|| alignment.clone())), None))
                 })
                 .unwrap()
             });
@@ -7667,6 +8061,7 @@ mod tests {
                 options: PileupOptions::default(),
                 rows: Vec::new(),
                 alignment: Some(alignment.clone()),
+                identities: Vec::new(),
             };
             let (loaded, final_logs) = captured_logs::capture(|| {
                 loaded_score_alignment(&args, &reads, &checked, None, Some(&pileup)).unwrap()
@@ -7707,12 +8102,13 @@ mod tests {
                 panic!("not score")
             };
             let (result, logs) = captured_logs::capture(|| {
-                score_reads_alignment_with(&args, RequiredTables::default(), |path, _| {
-                    Ok(AlignmentObservation::Regular(match path.to_str().unwrap() {
+                score_reads_alignment_with(&args, &mut RequiredEvidence::default(), |path, _| {
+                    let alignment = match path.to_str().unwrap() {
                         "missing.tsv" => None,
                         "primary.tsv" => Some(crate::testing::bwa_provenance("primary")),
                         _ => Some(crate::testing::bwa_provenance("keep-alt")),
-                    }))
+                    };
+                    Ok((AlignmentObservation::Regular(alignment), None))
                 })
             });
             let error = result.unwrap_err().to_string();
@@ -7724,172 +8120,6 @@ mod tests {
                 !logs.iter().any(|(_, text)| text.contains("record no alignment provenance")),
                 "{logs:?}"
             );
-        }
-
-        /// Without --strict-provenance, snapshots of required shards that disagree (one replaced
-        /// between observations) are left to the loaded tables, which replace them; a conflict
-        /// with a provenance-only table, or under --strict-provenance, still fails preflight.
-        #[rstest]
-        #[case::required_lenient(true, false, true)]
-        #[case::required_strict(true, true, false)]
-        #[case::provenance_only(false, false, false)]
-        fn review_scoring_defers_stale_required_shard_conflicts(
-            #[case] required: bool,
-            #[case] strict: bool,
-            #[case] deferred: bool,
-        ) {
-            use crate::evidence::AlignmentObservation;
-            let mut arguments = vec![
-                "score", "--vcf", "v", "--models", "m", "-o", "o", "--pileup", "a.tsv", "b.tsv",
-            ];
-            if strict {
-                arguments.push("--strict-provenance");
-            }
-            let Command::Score(args) = parse(&arguments).unwrap().command else {
-                panic!("not score")
-            };
-            let keep_alt = crate::testing::bwa_provenance("keep-alt");
-            let result = score_reads_alignment_with(
-                &args,
-                RequiredTables { strlen: false, pileup: required },
-                |path, _| {
-                    // a.tsv was observed before its replacement by a keep-alt shard.
-                    let stale = path == Path::new("a.tsv");
-                    Ok(AlignmentObservation::Regular(Some(if stale {
-                        crate::testing::bwa_provenance("primary")
-                    } else {
-                        keep_alt.clone()
-                    })))
-                },
-            );
-            if !deferred {
-                let error = result.unwrap_err().to_string();
-                assert!(error.contains("aligned differently"), "{error}");
-                return;
-            }
-            let (reads, checked) = result.unwrap();
-            assert_eq!(reads.provenance, None, "the stale snapshots stand for nothing");
-            assert_eq!(checked.len(), 2);
-            // The shards loaded agree: their provenance is the reads'.
-            let pileup = PileupTables {
-                options: PileupOptions::default(),
-                rows: Vec::new(),
-                alignment: Some(keep_alt.clone()),
-            };
-            let loaded =
-                loaded_score_alignment(&args, &reads, &checked, None, Some(&pileup)).unwrap();
-            assert_eq!(loaded.provenance, Some(keep_alt));
-        }
-
-        /// Even when conflicting required shards are deferred, each must agree with the
-        /// provenance-only group during preflight, whichever group is processed first.
-        #[rstest]
-        #[case::strlen_shards(true)]
-        #[case::pileup_shards(false)]
-        fn review_scoring_required_shards_check_provenance_only_at_startup(
-            #[case] strlen_shards: bool,
-            #[values("primary", "keep-alt")] provenance_only: &str,
-        ) {
-            use crate::evidence::AlignmentObservation;
-            let (required_option, unused_option) =
-                if strlen_shards { ("--strlen", "--pileup") } else { ("--pileup", "--strlen") };
-            let Command::Score(args) = parse(&[
-                "score",
-                "--vcf",
-                "v",
-                "--models",
-                "m",
-                "-o",
-                "o",
-                required_option,
-                "a.tsv",
-                "b.tsv",
-                unused_option,
-                "unused.tsv",
-            ])
-            .unwrap()
-            .command
-            else {
-                panic!("not score")
-            };
-            let error = score_reads_alignment_with(
-                &args,
-                RequiredTables { strlen: strlen_shards, pileup: !strlen_shards },
-                |path, _| {
-                    let setting = match path.to_str().unwrap() {
-                        "a.tsv" => "primary",
-                        "b.tsv" => "keep-alt",
-                        _ => provenance_only,
-                    };
-                    Ok(AlignmentObservation::Regular(Some(crate::testing::bwa_provenance(setting))))
-                },
-            )
-            .unwrap_err()
-            .to_string();
-            assert!(
-                error.contains("aligned differently") && error.contains("alt-project"),
-                "{error}"
-            );
-        }
-
-        /// Without --strict-provenance, required `--strlen` and `--pileup` tables whose snapshots
-        /// disagree are left to the loaded tables too; a conflict with a provenance-only group, or
-        /// under --strict-provenance, still fails preflight.
-        #[rstest]
-        #[case::both_required_lenient(true, true, false, true)]
-        #[case::both_required_strict(true, true, true, false)]
-        #[case::pileup_provenance_only(true, false, false, false)]
-        #[case::strlen_provenance_only(false, true, false, false)]
-        fn review_scoring_defers_required_conflicts_across_groups(
-            #[case] strlen: bool,
-            #[case] pileup: bool,
-            #[case] strict: bool,
-            #[case] deferred: bool,
-        ) {
-            use crate::evidence::AlignmentObservation;
-            let mut arguments = vec![
-                "score", "--vcf", "v", "--models", "m", "-o", "o", "--strlen", "s.tsv", "--pileup",
-                "p.tsv",
-            ];
-            if strict {
-                arguments.push("--strict-provenance");
-            }
-            let Command::Score(args) = parse(&arguments).unwrap().command else {
-                panic!("not score")
-            };
-            let keep_alt = crate::testing::bwa_provenance("keep-alt");
-            let result =
-                score_reads_alignment_with(&args, RequiredTables { strlen, pileup }, |path, _| {
-                    // s.tsv was observed before its replacement by a keep-alt table.
-                    Ok(AlignmentObservation::Regular(Some(if path == Path::new("s.tsv") {
-                        crate::testing::bwa_provenance("primary")
-                    } else {
-                        keep_alt.clone()
-                    })))
-                });
-            if !deferred {
-                let error = result.unwrap_err().to_string();
-                assert!(error.contains("aligned differently"), "{error}");
-                return;
-            }
-            let (reads, checked) = result.unwrap();
-            assert_eq!(reads.provenance, None, "the stale snapshots stand for nothing");
-            assert_eq!(checked.len(), 2);
-            // The tables loaded agree: their provenance is the reads'.
-            let strlen = StrlenTables {
-                options: crate::strlen::StrlenOptions::default(),
-                rows: Vec::new(),
-                alignment: Some(keep_alt.clone()),
-            };
-            let pileup = PileupTables {
-                options: PileupOptions::default(),
-                rows: Vec::new(),
-                alignment: Some(keep_alt.clone()),
-            };
-            let loaded =
-                loaded_score_alignment(&args, &reads, &checked, Some(&strlen), Some(&pileup))
-                    .unwrap();
-            assert_eq!(loaded.provenance, Some(keep_alt));
         }
 
         #[rstest]
@@ -7919,8 +8149,8 @@ mod tests {
                 panic!("not score")
             };
             let ((resolved, checked), logs) = captured_logs::capture(|| {
-                score_reads_alignment_with(&args, RequiredTables::default(), |path, _| {
-                    Ok(if path == fifo {
+                score_reads_alignment_with(&args, &mut RequiredEvidence::default(), |path, _| {
+                    let observation = if path == fifo {
                         if read {
                             AlignmentObservation::Regular(None)
                         } else {
@@ -7928,11 +8158,12 @@ mod tests {
                         }
                     } else {
                         AlignmentObservation::Regular(Some(tags.clone()))
-                    })
+                    };
+                    Ok((observation, None))
                 })
                 .unwrap()
             });
-            assert_eq!(checked.len(), if read { 2 } else { 1 });
+            assert_eq!(checked.pileup.len(), if read { 2 } else { 1 });
             assert_eq!(resolved.provenance, Some(tags));
             assert!(
                 !logs.iter().any(|(_, text)| text.contains("record no alignment provenance")),
@@ -8183,11 +8414,14 @@ mod tests {
             };
             // Initially absent, as with a skipped FIFO; published before the observation opens it.
             let before = b"##alignment={}\nunused\n";
-            let result =
-                score_reads_alignment_with(&args, RequiredTables::default(), |path, tags| {
+            let result = score_reads_alignment_with(
+                &args,
+                &mut RequiredEvidence::default(),
+                |path, tags| {
                     std::fs::write(path, before).unwrap();
-                    crate::evidence::observe_alignment_with_tags(path, tags)
-                });
+                    crate::evidence::observe_alignment_with_identity(path, tags)
+                },
+            );
             let error = format!("{:#}", result.unwrap_err());
             assert!(error.contains("write to another path"), "{error}");
             assert_eq!(std::fs::read(output).unwrap(), before);
@@ -9621,7 +9855,7 @@ mod tests {
             assert_eq!(rows[0].n_spanning, 4);
             assert_ne!(rows, measured(&StrlenOptions::default()));
             assert_eq!(
-                read_tables::<StrlenOptions>(&[&table]).unwrap(),
+                read_tables::<StrlenOptions>(&[&table]).unwrap().without_identities(),
                 StrlenTables::new(options, rows)
             );
         }

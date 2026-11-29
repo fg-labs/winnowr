@@ -1911,6 +1911,7 @@ dependencies = [
  "rayon",
  "rstest",
  "rust-htslib",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

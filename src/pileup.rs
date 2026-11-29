@@ -1795,7 +1795,8 @@ mod tests {
         let other = dir.path().join("q.tsv");
         write_pileup_table(&other, &rows[..1], options, None).unwrap();
         let tables = read_tables::<PileupOptions>(&[&path, &other]).unwrap();
-        assert_eq!(tables, PileupTables::new(options, rows.clone()));
+        assert_eq!(tables.identities.len(), 2);
+        assert_eq!(tables.without_identities(), PileupTables::new(options, rows.clone()));
 
         let mixed = dir.path().join("mixed.tsv");
         write_pileup_table(&mixed, &rows, "mapq30".parse().unwrap(), None).unwrap();
@@ -2184,7 +2185,7 @@ mod tests {
         let path = dir.path().join("pileup.tsv.gz");
         write_pileup_table(&path, &rows, options, None).unwrap();
         assert_eq!(
-            read_tables::<PileupOptions>(&[&path]).unwrap(),
+            read_tables::<PileupOptions>(&[&path]).unwrap().without_identities(),
             PileupTables::new(options, rows)
         );
     }

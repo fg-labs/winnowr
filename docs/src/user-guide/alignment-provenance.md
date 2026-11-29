@@ -119,11 +119,19 @@ When provenance is checked, an evidence table may contain at most one `##alignme
 
 Sources that still disagree are an error naming two of them and the tags: they should be of the
 same reads, so measure the tables again from them, set or remove the tags with
-`--alignment-tags`, or record nothing with `--alignment-tags none`. During provenance-only
-preflight, `score` inspects regular tables without loading their rows. Pipes and process
-substitutions are skipped at this stage, with a warning, so they are not consumed prematurely.
-A required stream is then read once for its rows and provenance declaration, which participates
-in the final model check before any calls are scored. Unused streams remain unopened.
+`--alignment-tags`, or record nothing with `--alignment-tags none`. `score` opens each table a
+model reads rows from once: a regular file's provenance is read during preflight, and its rows
+later, through that one handle, so a path replaced in between is never read in its place (the
+handle keeps the file, not its contents: a file rewritten in place is reported as changed since
+preflight only if its effective provenance changed; a path replaced by a pipe after
+it was found to be a regular file is kept open and read once, for its rows, from what its
+producer has written: if no producer has opened the pipe by then, the table is read as empty and
+rejected; a table no model reads rows from fails scoring at once in that case). Pipes
+and process substitutions are not opened during preflight, with a warning, so they are not
+consumed prematurely; a required stream is opened once, for its rows and provenance declaration,
+which participates in the final model check before any calls are scored. A table no model reads
+rows from is inspected for its provenance only if it is a regular file, and unused streams remain
+unopened.
 
 Every model records the provenance its tables have, not only models with read-evidence features:
 mapping quality, depth and allele depths come from the alignments too. Tables extracted with the
@@ -160,9 +168,9 @@ After loading required evidence, it compares the models with the effective prove
 loaded rows and any provenance-only inputs. An unknown-provenance decision waits for a required
 stream that could supply its declaration; other checks still run early. Without
 `--strict-provenance`, warnings about the reads' provenance are reported once, from the comparison
-of the loaded evidence, so a table replaced after startup is not reported against its earlier
-contents, and required tables that disagree at startup are compared again as loaded, failing only
-if they still disagree; with it, an error found at startup stops scoring there. Models that agree are
+of the loaded evidence; with it, an error found at startup stops scoring there. Tables whose
+provenance disagrees at startup fail scoring there either way, without waiting for their rows to be
+read. Models that agree are
 compared as one, the union of their tags (whatever the order of `--models`); models that differ
 are each compared. A "not checked" problem says why the reads' provenance is not known: neither
 `--alignments` nor `--alignment-tags` was given, the header identifies no aligner (and the tables
