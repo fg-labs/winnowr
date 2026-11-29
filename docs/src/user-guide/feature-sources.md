@@ -50,7 +50,8 @@ count them in warnings.
 ## Features measured from the reads
 
 With `--alignments`, `extract` reads the sample's BAM or CRAM once, on `--contigs`, and counts at
-each SNP and indel call the reads that:
+each SNP and indel call (a record whose ALTs are all as long as REF, one of them substituting more
+than one base, is not a call) the reads that:
 
 - are mapped, primary, not duplicates, not supplementary and pass QC;
 - have a MAPQ of at least 20 (and not 255, which means it is not available);
@@ -60,28 +61,53 @@ Their number is the call's depth, and `dp_norm` is that depth over the calls' me
 `--dp-median`); `mq` is the root mean square of their MAPQs. By default at most 600 reads are
 counted at a call: `extract` and `score` warn with the number of calls on each contig that reach
 that cap, whose depth saturates at it, and so their `dp_norm` at the cap over the median (for
-deeper data, `--alignment-settings maxreadsN` sets another cap: see below). For `as_alt_frac`, each
-SNP allele comes from the read's base (with a base quality of at least 10). For an indel,
-annotations choose among the existing ALT repeat-tract windows that cover every length-changing
-ALT, called or uncalled, including equivalent placements. They use the shortest qualifying
-window, then the leftmost on a tie, independently of ALT order. The read must align 5 flank bases
-on each side. This annotation window can differ from the original window used by
-[`winnowr pileup`](../tools/pileup.md), whose counts are unchanged. A read must have both the
-allele's length change and its bases across the comparison span (a base below the base quality,
-or `N`, matches any): a
-read of a called indel allele's length must have that allele's bases and not also those of an
-uncalled ALT allele of that length, and a read of the reference's length the reference's bases,
-with no indel among them. In `A>T,AT` called `0/2`, a read inserting an `A` is not `AT`; in
-`A>AT,AG` called `0/1`, a read inserting an `N` is neither. As ReblockGVCF keeps
-`AS_RAW_MQ` only for the ALT alleles the genotype calls (every ALT allele for a hom-ref or missing
-genotype), `as_alt_frac` is of the reads with the reference or a called ALT allele: reads with an
-uncalled ALT allele or neither allele, or whose allele cannot be read, count towards `mq` and
-`dp_norm` only. An indel record without a pure insertion or deletion allele (e.g. `CA>GTT,GA`),
-whose called ALT alleles have no SNP or pure insertion or deletion allele, or for which no
-candidate window covers all length-changing ALTs, has no `as_alt_frac`. For example,
-`CAAAAGT>CAAAGT,CAAAA` called `0/1` can use the `GT` tract's window to cover both changes even
-though the `A` deletion is listed first; the uncalled `GT` deletion is still excluded from both
-allele sums.
+deeper data, `--alignment-settings maxreadsN` sets another cap: see below). For `as_alt_frac`, each read's allele is found by matching
+it against every allele's haplotype, as GATK's `AS_RAW_MQ` compares reads with haplotypes:
+
+- **The window.** Each ALT, trimmed of the bases it shares with REF, is an event that can often be
+  placed elsewhere without changing the haplotype (an indel in a repeat, or the length change of a
+  complex allele, which can be written at either edge of its substitutions, and whose inserted and
+  deleted bases can be written as separate gaps, all of them or the first or last few; an MNP
+  allele is read as a complex one). The span of those
+  placements is the ALT's roll interval, and the record's window is the union of its ALTs' roll
+  intervals and its REF. A record whose window is longer than 300 bases (a long repeat or REF) has no
+  `as_alt_frac`.
+- **The haplotypes.** REF and every ALT, called or not, are candidates, each with its bases over
+  the window and the 4 bases between the window and each anchor (below). `*` and symbolic alleles
+  such as `<NON_REF>` are not candidates.
+- **The read.** The anchors are the 5th base before the window and the 5th after it. A read's
+  bases between them are compared, wherever its aligner placed an indel among them. A read
+  aligned at both anchors is compared with each candidate's whole haplotype. A read that is not
+  aligned at one of them (it ends, is soft-clipped, or has a deletion there) is compared from the
+  other anchor over the bases it has, its soft-clipped bases included, with as much of each
+  haplotype: a read ending two bases past a SNP is read, as HaplotypeCaller reads it, and a read
+  ending inside a repeat is uninformative if its bases match more than one candidate's (with more
+  of the repeat than a shorter allele has, it matches a longer one alone). A read that does not
+  reach the window from its anchor has no allele. A read aligned at
+  neither anchor, or with a reference skip (`N`) at or between them, has no allele: if it is
+  counted at the call (a read that skips the whole of its overlap with the call's REF and the 5
+  bases on either side is not), it counts towards `mq` and `dp_norm` only.
+- **The allele.** A read matching exactly one candidate has that allele (a base below base quality
+  10, or `N`, matches any base); a read matching more than one is uninformative. A read matching
+  none has the allele at the strictly smallest edit distance, if it is at most 2 (e.g. a read with
+  a sequencing error, or a stutter read one repeat unit from the called allele); otherwise it has
+  none.
+
+Unit edit costs can tie where HaplotypeCaller's likelihoods would not: in `A>T,AT`, a read
+inserting `A` is one edit from both REF and `AT`, and counts for neither (GATK would credit `AT`).
+As ReblockGVCF keeps `AS_RAW_MQ` only for the ALT alleles the genotype calls (every ALT allele for a
+hom-ref or missing genotype), `as_alt_frac` is of the reads with the reference or a called ALT
+allele: reads with an uncalled ALT allele or no allele count towards `mq` and `dp_norm` only. For
+example, in `CAAAAGT>CAAAGT,CAAAA` called `1/2`, a read deleting a GT from the GT run is `CAAAA`
+however its CIGAR places the deletion in the run, and called `0/1` it is in neither sum. `*` is not a
+candidate, so a read of it (a deletion from upstream) follows the same rule against the other
+alleles: it counts for one only if it is uniquely nearest, within two edits. The soft-clipped bases
+of a read whose alignment ends between the anchors are compared as any bases are, as far as the
+other anchor, so a read whose clipped bases there are not the allele's (an adapter, or a chimeric
+read) has an allele only if it is within two edits of one. Clipped bases past that anchor are not
+compared. Indel records without a pure
+insertion or deletion allele (e.g. `CA>GTT,GA`) are read too, though [`winnowr
+pileup`](../tools/pileup.md), whose counts are unchanged, gives them no row.
 
 A call at which no read is counted has no `mq` or `as_alt_frac`, and a `dp_norm` of 0. When more
 than half of the calls have no read counted, their median depth is 0, and `dp_norm` is missing for
@@ -94,7 +120,7 @@ or contigs, or none passes the settings.
 
 `--alignment-settings` changes which reads are counted, as comma-separated settings over the
 defaults (`mapq20,bq10,flank5,maxreads600`), each given at most once: `mapqN`, the lowest MAPQ a
-read is counted at; `bqN`, the lowest base quality of a SNP base counted at an allele; `flankN`,
+read is counted at; `bqN`, the base quality below which a read base matches any allele's; `flankN`,
 the flank (see below); and `maxreadsN`, the most reads counted at a call (from 1 to
 285,925,104,992,708, so that the sums of squared MAPQs cannot overflow). For a VCF called in
 DRAGEN mode, whose HaplotypeCaller counts reads from MAPQ 1, use `--alignment-settings mapq1`; for
@@ -121,11 +147,11 @@ without changing the pileup counts. A cap below 600 changes the features, but se
 reads: most calls are read until their pileup counts, which the same pass measures even when no
 pileup evidence is written, are full.
 
-The flank sets both the bases beside a call within which a read counts, and the bases an indel
-read must align beyond the repeat tract. HaplotypeCaller takes the reads within 2 bases of a
-variant; the default flank is 5, the pileup's, so that one pass over the reads measures both (see
-below). In the comparison below, `flank2` gave slightly closer `mq` (71.6% of calls equal, against
-66.4% with `flank5`, at `mapq1`).
+The flank sets both the bases beside a call within which a read counts, and how far beyond each
+end of the allele window the anchors are, between which a read is compared with each allele.
+HaplotypeCaller takes the reads within 2 bases of a variant; the default flank is 5, the pileup's,
+so that one pass over the reads measures both (see below). In the comparison below, `flank2` gave
+slightly closer `mq` (71.6% of calls equal, against 66.4% with `flank5`, at `mapq1`).
 
 These are the reads as they are aligned, so the values approximate HaplotypeCaller's, which
 reassembles and downsamples the reads and assigns reads to alleles by likelihood; both count the
@@ -327,23 +353,53 @@ zero-VarDP fallback; they differ from the `gvcf` source as the `vcf` source's do
   where HaplotypeCaller downsamples: in the satellite repeats beside the chr20 centromere the gVCF
   records 30 to 50 reads at calls where 600 (the most counted by default) overlap; 353 calls reach
   that cap.
-- `as_alt_frac` is within 0.05 at 90.3% of calls, and within 0.1 at 94.4%. SNPs agree more closely
-  (99th percentile 0.19) than indels (median 0.023, 99th percentile 1), whose reads are assigned by
-  their length and bases across the repeat tract, not by HaplotypeCaller's likelihoods. Of the 359
-  calls without a value, 328 are indels: records without a pure insertion or deletion allele, or
-  with no read spanning the repeat tract. The figures were measured before several refinements:
-  current annotations choose an ALT-order-independent window covering every length-changing
-  ALT, rather than relying on the pileup or called-ALT window. Indel records without a pure
-  insertion or deletion allele, without a readable called allele, or without a qualifying window
-  have no allele sums. A read of a called indel allele's length also needs that allele's bases;
-  reads without bases (SEQ `*`), or with a reference skip (`N`) between the anchors, are in neither
-  allele's sum. The historical counts above have not been remeasured with these rules.
+- `as_alt_frac` is within 0.05 at 90.3% of calls, and within 0.1 at 94.4%, with the length-based
+  reader that the haplotype reader replaced (see below for the current reader).
 - With `mapq20` on this DRAGEN-mode VCF, the 1,174 calls without `mq` are those where every read
   has a MAPQ below 20; their `dp_norm` is 0.
 
 Both measurements logged version `0.1.2-9f83008f6215-dirty`: revision `9f83008f6215`
 with uncommitted changes. That version does not identify an exact reproducible source snapshot;
 the tables describe that development build, not the current allele matching.
+
+#### `as_alt_frac` with the haplotype reader
+
+The allele sums were remeasured when the haplotype reader (above) replaced the length-based one,
+on the same sample's chr20 calls (123,031) and on its calls on chr1 to chr22 and chrX (4,955,428),
+with `--alignment-settings mapq1`. Agreement with the `gvcf` source's `as_alt_frac` is over the
+calls where both have a value: the Pearson correlation, the mean absolute difference and the share
+within 0.05. "Nearest off" is the haplotype reader without its nearest-allele step (exact matches
+only), measured to decide whether to keep that step.
+
+| reader (chr1-22, X) | calls | with a value | correlation | mean difference | within 0.05 |
+|---------------------|-------|--------------|-------------|-----------------|-------------|
+| length-based, SNPs | 4,002,393 | 4,000,842 | 0.987 | 0.0090 | 96.9% |
+| haplotype, SNPs | | 4,000,402 | 0.986 | 0.0088 | 97.2% |
+| nearest off, SNPs | | 3,948,991 | 0.935 | 0.0261 | 93.7% |
+| length-based, indels | 953,035 | 892,872 | 0.825 | 0.0792 | 71.4% |
+| haplotype, indels | | 950,423 | 0.852 | 0.0610 | 77.1% |
+| nearest off, indels | | 922,488 | 0.827 | 0.0761 | 75.0% |
+
+On the 878,074 indel calls where all three have a value, the haplotype reader agrees best
+(correlation 0.887, mean difference 0.052, 78.7% within 0.05, against 0.836, 0.076 and 71.8% for
+the length-based reader and 0.838, 0.073 and 75.5% without the nearest-allele step), and it gives
+a value at 57,551 more indel calls (records without a pure insertion or deletion allele, and reads
+the old windows did not anchor). chr20 alone gives the same ordering. The `pileup` rows on chr20
+were identical before and after.
+
+Reads whose alignment ends between the anchors, and their soft-clipped bases, account for much of
+that agreement. Reading only the reads aligned at both anchors, the haplotype reader agreed less
+closely on SNPs (93.2% within 0.05, correlation 0.977) than the length-based one, which took every
+read with the SNP's base: about 5% of the reads HaplotypeCaller counts at a SNP end within 5 bases
+of it, and even at SNPs with no other call within 50 bases, 95.3% were within 0.05 on chr20,
+against 99.0% with the length-based reader. Indels gained
+from the soft-clipped bases, which HaplotypeCaller also reads: a read ending a few bases past an
+indel is often aligned without a gap and clipped there. On chr20, 68.1% of indels were within 0.05
+with only the reads aligned at both anchors, 67.7% with the reads ending between the anchors but
+not their soft-clipped bases, and 74.9% with those bases. Where calls are within a few bases of each other, HaplotypeCaller's
+haplotype is several records and a read's aligner may write it otherwise (e.g. as one insertion),
+so a read can be more than two edits from every allele of one record: SNPs with another call
+within 5 bases agree least (83.8% within 0.05 on chr20, 81.5% with the length-based reader).
 
 To compare the current implementation with the `gvcf` table, extract a separate table for each
 MAPQ threshold and compare them as above:

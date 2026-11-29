@@ -290,6 +290,13 @@ pub fn allele_deltas<S: AsRef<[u8]>>(alleles: &[S], genotype: Genotype) -> Optio
     Some((first.min(second), first.max(second)))
 }
 
+/// True for an allele of bases: not empty, `*`, symbolic (e.g. `<NON_REF>`), a breakend or
+/// missing (`.`).
+#[must_use]
+pub fn is_sequence_allele(allele: &[u8]) -> bool {
+    !allele.is_empty() && allele != SPANNING_DELETION && !is_non_sequence(allele)
+}
+
 /// The length change (in bp) of an allele relative to the reference allele, or `None` if the
 /// allele is `*`, symbolic, a breakend or missing (`.`).
 #[must_use]
@@ -363,6 +370,16 @@ mod tests {
     ) {
         let got = normalize_alleles(pos, alleles, fetch).unwrap();
         assert_eq!(got, normalized(expected_pos, expected));
+    }
+
+    #[test]
+    fn sequence_alleles_are_bases() {
+        for allele in ["A", "acgt", "N"] {
+            assert!(is_sequence_allele(allele.as_bytes()), "{allele}");
+        }
+        for allele in ["", "*", ".", "<NON_REF>", "<DEL>", "G[chr2:10[", ".G", "G."] {
+            assert!(!is_sequence_allele(allele.as_bytes()), "{allele}");
+        }
     }
 
     #[test]

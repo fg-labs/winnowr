@@ -17,8 +17,8 @@
 //! indel placed anywhere in the tract counts. When an indel record also has an alternate as long
 //! as the reference (e.g. `A>T,AT`), a read without a length change is read by its bases where
 //! that alternate substitutes them. Reads with neither allele count as "other". The read
-//! annotations' allele sums (see [`MapqSums`]) read alleles alike, but a read of an indel
-//! allele's length must also have that allele's bases across the tract.
+//! annotations' allele sums (see [`MapqSums`]) read alleles otherwise, by matching each read
+//! against every allele's haplotype (see [`crate::haplotype_alleles`]).
 //!
 //! Every read is counted, so the two reads of a fragment whose mates overlap a site count twice
 //! (as in HaplotypeCaller's mapping-quality sums, which count both mates).
@@ -30,9 +30,10 @@ use anyhow::{Context, Result, bail};
 use smallvec::SmallVec;
 
 use crate::alignment_provenance::AlignmentProvenance;
-use crate::alleles::{Genotype, length_change, trim_alleles, variant_type_of};
+use crate::alleles::{Genotype, length_change, variant_type_of};
 use crate::common::{PhaseTimer, VariantType};
 use crate::evidence::{Evidence, EvidenceTables, write_table};
+use crate::haplotype_alleles::{HaplotypeAlleles, Sum};
 use crate::read_annotations::{
     LEGACY_MAX_READS, MapqSums, ReadAnnotationOptions, UNAVAILABLE_MAPQ,
 };
@@ -41,7 +42,7 @@ use crate::read_pass::{
     sweep_clusters,
 };
 use crate::read_settings::ReadSettings;
-use crate::strlen::{RepeatTract, tract_of_record, tract_window};
+use crate::strlen::{tract_of_record, tract_window};
 use crate::vcf_source::{CalledAlts, called_alts, counts_allele};
 
 /// The columns of a pileup table, in file order.
@@ -124,8 +125,8 @@ impl PileupOptions {
         PileupOptions { min_base_quality, flank, ..PileupOptions::default() }
     }
 
-    /// True if the pileup reads alleles as read annotations do (the same base quality and
-    /// flank), so that one pass over the reads can measure both.
+    /// True if the pileup reads alleles with the read annotations' base quality and flank, so
+    /// that one pass over the reads can measure both (each still classifies alleles its own way).
     #[must_use]
     pub fn reads_alleles_as(&self, annotations: &ReadAnnotationOptions) -> bool {
         self.settings().alleles_key() == annotations.settings.alleles_key()
@@ -289,16 +290,13 @@ struct Substitutions {
 }
 
 impl Substitutions {
-    /// The substitutions of `alts` (each as long as `reference`) in a record at 1-based `pos`,
-    /// with the bases of the `called` ones among them as its alternate alleles, or `None` if no
-    /// alternate differs from the reference (ignoring case). The positions are those where any
-    /// of `alts` differs, so that a read of an alternate not `called` is neither the reference
-    /// nor a called allele (see [`Substitutions::allele_of`]).
+    /// The substitutions of `alts` (each as long as `reference`) in a record at 1-based `pos`:
+    /// the positions where any of them differs from the reference (ignoring case), and each one's
+    /// bases there; or `None` if none differs.
     fn of<'a>(
         pos: u64,
         reference: &[u8],
         alts: impl Iterator<Item = &'a [u8]> + Clone,
-        called: impl Iterator<Item = &'a [u8]>,
     ) -> Option<Substitutions> {
         let differs = |offset: usize| {
             alts.clone().any(|alt| !alt[offset].eq_ignore_ascii_case(&reference[offset]))
@@ -314,7 +312,7 @@ impl Substitutions {
         Some(Substitutions {
             positions: offsets.iter().map(|&offset| start + offset as i64).collect(),
             reference: bases(reference),
-            alts: called.map(bases).collect(),
+            alts: alts.map(bases).collect(),
         })
     }
 
@@ -373,280 +371,12 @@ enum SiteKind {
         flank: u64,
         /// The reference tract length.
         length: i64,
-        /// The alternate alleles with a length change: their length changes, which the pileup
-        /// counts read, and their bases across the tract, which the read annotations' sums also
-        /// check.
-        alts: IndelAlleles,
+        /// The length changes of the alternate alleles with one (not 0).
+        deltas: Vec<i64>,
         /// The substitutions of the alternate alleles as long as the reference (e.g. `T` in
         /// `A>T,AT`), which tell apart the reads without a length change.
         same_length: Option<Substitutions>,
     },
-}
-
-/// The called alternate alleles of an indel record with a length change, pure or complex: each
-/// one's length change, which a read's length change across the repeat tract is compared with,
-/// and, when the read annotations' sums are measured, the alleles' bases (see [`IndelBases`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct IndelAlleles {
-    /// Each called alternate allele's length change (not 0).
-    deltas: Vec<i64>,
-    /// The bases the sums check, or `None` if the sums do not read the site (boxed: a site the
-    /// pileup counts alone reads holds none; see [`Target::of_record`]).
-    bases: Option<Box<IndelBases>>,
-}
-
-impl IndelAlleles {
-    /// True if a called allele has length change `delta`.
-    fn has_delta(&self, delta: i64) -> bool {
-        self.deltas.contains(&delta)
-    }
-}
-
-/// The bases of an indel record's alleles across its repeat tract, which a read must also have
-/// to be in the read annotations' sums (the pileup counts read the length alone): a read of a
-/// called alternate allele's length must have that allele's bases, and not also those of an
-/// uncalled alternate of that length (in `A>T,AT` called `0/2`, a read inserting `A` has `AT`'s
-/// length, but not its bases; in `A>AT,AG` called `0/1`, a read inserting a low-quality base has
-/// both `AT`'s and `AG`'s); a read of the reference's length must have the reference's bases,
-/// with no indel among them; a read of a called alternate allele as long as the reference (by its
-/// substituted bases) must have that allele's bases, with no indel among them.
-///
-/// Each allele's bases are its haplotype over the tract, the record's REF and every alternate
-/// allele's equivalent change placements (see [`comparison_span`]): the reference from the start
-/// of any of them up to the record, the allele, and the reference after the REF up to their end. A read with
-/// an allele's change placed elsewhere in its tract (e.g. the last GT of a run deleted, where the
-/// allele deletes the first) has the same bases. Where that span reaches past the anchors (e.g.
-/// a long REF of a record with several tracts), it is cut to them, and the allele's bases beyond the anchors are not checked
-/// (the cut assumes the allele's change lies within the anchors: a record with an allele whose
-/// change lies past them has no allele sums; see [`Site::reads_every_alt`]).
-///
-/// The flank bases between the span and the anchors are not compared, but a read must have no
-/// net length change there: its length change must lie in the span, as the allele's does (see
-/// [`IndelBases::window`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct IndelBases {
-    /// The 0-based, half-open reference span the bases are over, within the anchors.
-    span: (i64, i64),
-    /// The reference's bases over the span (upper case).
-    reference: Vec<u8>,
-    /// Each called alternate allele's length change (not 0) and its bases over the span.
-    called: Vec<(i64, Vec<u8>)>,
-    /// Each uncalled alternate allele's length change (not 0) and its bases over the span.
-    uncalled: Vec<(i64, Vec<u8>)>,
-    /// Each called alternate allele as long as the reference: its bases over the span.
-    same_length: Vec<Vec<u8>>,
-}
-
-impl IndelBases {
-    /// The bases of a record at 1-based `pos` with `reference`, and of its `called` and
-    /// `uncalled` alternates (pure or complex, and those as long as the reference), across
-    /// `tract`, the REF and every alternate's equivalent placements (see [`comparison_span`]),
-    /// within the anchors `first` and `last`, or `None` if the contig does not hold them (as for every
-    /// record that is measured: one past the contig's end is an error).
-    fn of<'a>(
-        contig: &[u8],
-        pos: u64,
-        reference: &[u8],
-        (called, uncalled): (impl Iterator<Item = &'a [u8]>, impl Iterator<Item = &'a [u8]>),
-        tract: &RepeatTract,
-        (first, last): (i64, i64),
-    ) -> Option<IndelBases> {
-        let (called, uncalled): (Vec<&[u8]>, Vec<&[u8]>) = (called.collect(), uncalled.collect());
-        let start = pos.checked_sub(1)? as i64;
-        let ref_end = start + reference.len() as i64;
-        // Every alternate's change, so that a read with an equivalent change elsewhere in its
-        // tract (e.g. the last GT of a run deleted, not the first) is compared across it; those
-        // past the anchors are cut to them below (the record then has no allele sums).
-        let changes = called.iter().chain(&uncalled).filter_map(|&alt| {
-            length_change(reference, alt).filter(|&delta| delta != 0)?;
-            comparison_span(contig, pos, reference, alt, (first, last))
-        });
-        let (core_start, core_end) = changes.fold(
-            (start.min(tract.start as i64), ref_end.max(tract.end as i64)),
-            |(beg, end), (change_start, change_end)| {
-                (beg.min(change_start as i64), end.max(change_end as i64))
-            },
-        );
-        let before = contig.get(usize::try_from(core_start).ok()?..usize::try_from(start).ok()?)?;
-        let after = contig.get(usize::try_from(ref_end).ok()?..usize::try_from(core_end).ok()?)?;
-        // The bases outside the anchors, which a read's bases between them do not cover.
-        let (cut_start, cut_end) =
-            ((first - core_start).max(0) as usize, (core_end - (last + 1)).max(0) as usize);
-        let bases_of = |allele: &[u8]| -> Vec<u8> {
-            let bases: Vec<u8> =
-                before.iter().chain(allele).chain(after).map(u8::to_ascii_uppercase).collect();
-            let kept = bases.len().saturating_sub(cut_end);
-            bases.get(cut_start..kept).unwrap_or_default().to_vec()
-        };
-        let with_length_change = |alts: &[&[u8]]| {
-            alts.iter()
-                .filter_map(|&alt| {
-                    let delta = length_change(reference, alt).filter(|&delta| delta != 0)?;
-                    Some((delta, bases_of(alt)))
-                })
-                .collect()
-        };
-        let same_length = called
-            .iter()
-            .filter(|&&alt| length_change(reference, alt) == Some(0))
-            .map(|&alt| bases_of(alt))
-            .collect();
-        Some(IndelBases {
-            span: (core_start.max(first), core_end.min(last + 1)),
-            reference: bases_of(reference),
-            called: with_length_change(&called),
-            uncalled: with_length_change(&uncalled),
-            same_length,
-        })
-    }
-
-    /// The query positions of a read's bases over the span, given its anchors at query positions
-    /// `first_query` and `last_query`, or `None` if they cannot be compared.
-    ///
-    /// They are the bases after the read's base at the reference position just before the span
-    /// and before its base at the reference position just after it (or from or to its anchor,
-    /// where the span reaches one), so that bases inserted at either edge are in them. Both of
-    /// those bases must be aligned (not deleted), and the read must have no net length change
-    /// between each of them and its anchor, even where an insertion in one flank and a deletion
-    /// in the other cancel out: otherwise its indel is outside the span, where the allele's is
-    /// not. A read without bases (SEQ `*`) has none.
-    fn window(
-        &self,
-        record: &rust_htslib::bam::Record,
-        cigar: &[rust_htslib::bam::record::Cigar],
-        (first, last): (i64, i64),
-        (first_query, last_query): (u64, u64),
-    ) -> Option<std::ops::Range<usize>> {
-        let (beg, end) = self.span;
-        let start = u64::try_from(record.pos()).ok()?;
-        // The query position aligned at a reference position, if it is as far from the anchor's
-        // as on the reference (no length change between them).
-        let aligned = |at: i64, anchor: i64, anchor_query: u64| -> Option<u64> {
-            let query = query_position_at(cigar, start, u64::try_from(at).ok()?)?;
-            (query.abs_diff(anchor_query) == at.abs_diff(anchor)).then_some(query)
-        };
-        let from =
-            if beg > first { aligned(beg - 1, first, first_query)? + 1 } else { first_query };
-        let to = if end <= last { aligned(end, last, last_query)? } else { last_query + 1 };
-        let window = from as usize..(to as usize).max(from as usize);
-        (window.end <= record.seq_len()).then_some(window)
-    }
-
-    /// True if the read's bases at the query positions `window` are `bases`: a base below the
-    /// base quality, or `N`, matches any.
-    fn has_bases(
-        record: &rust_htslib::bam::Record,
-        window: &std::ops::Range<usize>,
-        bases: &[u8],
-        options: &PileupOptions,
-    ) -> bool {
-        let (qualities, sequence) = (record.qual(), record.seq());
-        bases.len() == window.len()
-            && window.clone().zip(bases).all(|(query, &base)| {
-                let quality = qualities.get(query).copied().unwrap_or(0xff);
-                let read_base = sequence[query].to_ascii_uppercase();
-                read_base == base
-                    || read_base == b'N'
-                    || (quality < options.min_base_quality && quality != 0xff)
-            })
-    }
-
-    /// The allele in the sums of a read whose anchors are at query positions `first_query` and
-    /// `last_query`, with length change `delta` between them: [`ALT`] if it has the bases of a
-    /// called alternate allele of that length change and of no uncalled one, [`REF`] if it has
-    /// no length change and the reference's bases with no indel among them, else [`OTHER`] (as
-    /// for a read that skips reference, `N`, between its anchors: its length change is not an
-    /// indel).
-    fn summed(
-        &self,
-        record: &rust_htslib::bam::Record,
-        cigar: &[rust_htslib::bam::record::Cigar],
-        anchors: (i64, i64),
-        queries: (u64, u64),
-        delta: i64,
-        options: &PileupOptions,
-    ) -> usize {
-        if has_ref_skip_between(cigar, record.pos(), anchors) {
-            return OTHER;
-        }
-        let Some(window) = self.window(record, cigar, anchors, queries) else {
-            return OTHER;
-        };
-        let has = |bases: &[u8]| Self::has_bases(record, &window, bases, options);
-        if delta == 0 {
-            let clean = !self.has_indel(record, cigar, anchors);
-            return if clean && has(&self.reference) { REF } else { OTHER };
-        }
-        let any = |alleles: &[(i64, Vec<u8>)]| {
-            alleles.iter().any(|(alt_delta, bases)| *alt_delta == delta && has(bases))
-        };
-        if any(&self.called) && !any(&self.uncalled) { ALT } else { OTHER }
-    }
-
-    /// The allele in the sums of a read with no length change whose substituted bases are those
-    /// of a called alternate allele as long as the reference (see [`SiteKind::Indel`]): [`ALT`]
-    /// if it has that allele's bases across the span too, with no indel among them, else
-    /// [`OTHER`] (e.g. in `CA>C,GA` called `1/2`, a read with the `G` of `GA` and another `G` in
-    /// the A tract), or that skips reference (`N`) between its anchors.
-    fn summed_same_length(
-        &self,
-        record: &rust_htslib::bam::Record,
-        cigar: &[rust_htslib::bam::record::Cigar],
-        anchors: (i64, i64),
-        queries: (u64, u64),
-        options: &PileupOptions,
-    ) -> usize {
-        if has_ref_skip_between(cigar, record.pos(), anchors) {
-            return OTHER;
-        }
-        let Some(window) = self.window(record, cigar, anchors, queries) else {
-            return OTHER;
-        };
-        let has = |bases: &Vec<u8>| Self::has_bases(record, &window, bases, options);
-        let clean = !self.has_indel(record, cigar, anchors);
-        if clean && self.same_length.iter().any(has) { ALT } else { OTHER }
-    }
-
-    /// True if a read has an insertion or deletion in the span, or an insertion at either edge
-    /// of it within the anchors (see [`has_indel_within`]).
-    fn has_indel(
-        &self,
-        record: &rust_htslib::bam::Record,
-        cigar: &[rust_htslib::bam::record::Cigar],
-        anchors: (i64, i64),
-    ) -> bool {
-        let start = u64::try_from(record.pos()).unwrap_or_default();
-        has_indel_within(cigar, start, self.span, anchors)
-    }
-}
-
-/// True if a read aligned from 0-based `start` with `cigar` skips reference (`N`) between the
-/// anchors `first` and `last` (exclusive): a skip, unlike a deletion, is no allele.
-fn has_ref_skip_between(
-    cigar: &[rust_htslib::bam::record::Cigar],
-    start: i64,
-    (first, last): (i64, i64),
-) -> bool {
-    use rust_htslib::bam::record::Cigar;
-    let mut at = start;
-    for op in cigar {
-        match *op {
-            Cigar::Match(len) | Cigar::Equal(len) | Cigar::Diff(len) | Cigar::Del(len) => {
-                at += i64::from(len);
-            }
-            Cigar::RefSkip(len) => {
-                if at < last && at + i64::from(len) > first + 1 {
-                    return true;
-                }
-                at += i64::from(len);
-            }
-            Cigar::Ins(_) | Cigar::SoftClip(_) | Cigar::HardClip(_) | Cigar::Pad(_) => {}
-        }
-        if at >= last {
-            break;
-        }
-    }
-    false
 }
 
 /// True if consecutive skipped reference bases cover the entire half-open annotation span.
@@ -674,42 +404,6 @@ fn skips_span(
             Cigar::Ins(_) | Cigar::SoftClip(_) | Cigar::HardClip(_) | Cigar::Pad(_) => {}
         }
         if at >= end {
-            break;
-        }
-    }
-    false
-}
-
-/// True if a read aligned from 0-based `start` with `cigar` has an insertion or deletion within
-/// the 0-based, half-open reference span `(beg, end)`, or an insertion at either edge of it
-/// between the anchors `first` and `last` (inclusive: an insertion before `first` or after
-/// `last` is outside them, and changes no allele).
-fn has_indel_within(
-    cigar: &[rust_htslib::bam::record::Cigar],
-    start: u64,
-    (beg, end): (i64, i64),
-    (first, last): (i64, i64),
-) -> bool {
-    use rust_htslib::bam::record::Cigar;
-    let mut at = start as i64;
-    for op in cigar {
-        match *op {
-            Cigar::Match(len) | Cigar::Equal(len) | Cigar::Diff(len) => at += i64::from(len),
-            Cigar::Del(len) | Cigar::RefSkip(len) => {
-                if at < end && at + i64::from(len) > beg {
-                    return true;
-                }
-                at += i64::from(len);
-            }
-            Cigar::Ins(_) => {
-                // Inserted before the reference base `at`.
-                if (beg.max(first + 1)..=end.min(last)).contains(&at) {
-                    return true;
-                }
-            }
-            Cigar::SoftClip(_) | Cigar::HardClip(_) | Cigar::Pad(_) => {}
-        }
-        if at > end {
             break;
         }
     }
@@ -747,85 +441,25 @@ impl Site {
         alts: &[S],
         options: &PileupOptions,
     ) -> Option<Site> {
-        Site::of_called(contig, pos, reference, alts, |_| true, options, None)
-    }
-
-    /// The site of a record as [`Site::of_record`] reads it, but whose alternate alleles are
-    /// only those `called` (by 1-based index): a read is classified against every alternate (the
-    /// record's variant type, substituted positions and span are its own), and a read of an
-    /// alternate not called is [`OTHER`], neither the reference nor an alternate. An indel's
-    /// repeat tract is that of the called alternates, or the record's when they have none.
-    ///
-    /// As the substituted positions include those only an uncalled alternate substitutes, a read
-    /// whose base there is deleted, not aligned or below the base quality has no allele (and so
-    /// is in neither allele sum), even if its bases at the called alternates' positions are read.
-    ///
-    /// With `annotation_tract`, uses that independently selected tract and holds the alleles'
-    /// bases for annotation sums (see [`IndelBases`]); pileup-only sites use the original tract
-    /// selection and do not build base templates.
-    fn of_called<S: AsRef<[u8]>>(
-        contig: &[u8],
-        pos: u64,
-        reference: &[u8],
-        alts: &[S],
-        called: impl Fn(u32) -> bool,
-        options: &PileupOptions,
-        annotation_tract: Option<&RepeatTract>,
-    ) -> Option<Site> {
         let is_usable = |alt: &&[u8]| *alt != b"*" && *alt != b"." && alt.first() != Some(&b'<');
         let usable = || alts.iter().map(AsRef::as_ref).filter(is_usable);
-        let called = &called;
-        let usable_called_or_not = move |is_called: bool| {
-            (1..)
-                .zip(alts)
-                .filter(move |&(index, _)| called(index) == is_called)
-                .map(|(_, alt)| alt.as_ref())
-                .filter(is_usable)
-        };
-        let usable_called = move || usable_called_or_not(true);
         match variant_type_of(reference, alts)? {
             VariantType::Snp => {
                 // Every usable alternate is as long as the reference and differs at one base.
-                let substitutions = Substitutions::of(pos, reference, usable(), usable_called())?;
+                let substitutions = Substitutions::of(pos, reference, usable())?;
                 let span = substitutions.span();
                 Some(Site { kind: SiteKind::Snp(substitutions), span })
             }
             VariantType::Indel => {
-                // The called alternates' tract, so that a read of a called allele of another
-                // tract than the record's first is read across its own (the sums are read only
-                // if its anchors take in every alternate's change: see `reads_every_alt`).
-                let called_alts: Vec<&[u8]> = usable_called().collect();
-                let tract = annotation_tract
-                    .cloned()
-                    .or_else(|| tract_of_record(contig, pos, reference, &called_alts))
-                    .or_else(|| tract_of_record(contig, pos, reference, alts))?;
+                let tract = tract_of_record(contig, pos, reference, alts)?;
                 let ((first, last), span) = tract_window(&tract, options.flank);
-                let deltas = usable_called()
+                let deltas = usable()
                     .filter_map(|alt| length_change(reference, alt))
                     .filter(|&delta| delta != 0)
                     .collect();
-                let bases = if annotation_tract.is_some() {
-                    Some(Box::new(IndelBases::of(
-                        contig,
-                        pos,
-                        reference,
-                        (usable_called(), usable_called_or_not(false)),
-                        &tract,
-                        (first, last),
-                    )?))
-                } else {
-                    None
-                };
-                let alts = IndelAlleles { deltas, bases };
-                // Without a called alternate as long as the reference, a read of one that is not
-                // called is still told apart from the reference, as other.
                 let is_same_length = |alt: &&[u8]| alt.len() == reference.len();
-                let same_length = Substitutions::of(
-                    pos,
-                    reference,
-                    usable().filter(is_same_length),
-                    usable_called().filter(is_same_length),
-                );
+                let same_length =
+                    Substitutions::of(pos, reference, usable().filter(is_same_length));
                 // A read must also overlap the substituted bases, wherever they are.
                 let span = same_length.as_ref().map_or(span, |substitutions| {
                     let (beg, end) = substitutions.span();
@@ -837,7 +471,7 @@ impl Site {
                         last,
                         flank: options.flank,
                         length: tract.length() as i64,
-                        alts,
+                        deltas,
                         same_length,
                     },
                     span,
@@ -845,130 +479,6 @@ impl Site {
             }
         }
     }
-
-    /// True if the site's anchors take in the change of every alternate allele with a length
-    /// change, called or not (as an SNP site always does): its own repeat tract for a pure
-    /// insertion or deletion (including equivalent rotations), or its deleted bases for a complex allele, must lie
-    /// after the first anchor and up to the last. Otherwise a read of an alternate whose change
-    /// lies outside the anchors has no length change between them, and would be read as the
-    /// reference (e.g. a GT deleted past the anchors of the called A deletion in
-    /// `CAAAAGT>CAAAGT,CAAAA` called `0/1`).
-    fn reads_every_alt<S: AsRef<[u8]>>(
-        &self,
-        contig: &[u8],
-        pos: u64,
-        reference: &[u8],
-        alts: &[S],
-    ) -> bool {
-        let SiteKind::Indel { first, last, .. } = self.kind else {
-            return true;
-        };
-        changes_within_anchors(contig, pos, reference, alts, (first, last))
-    }
-}
-
-/// Whether every length-changing ALT, called or not, fits inside these annotation anchors.
-fn changes_within_anchors<S: AsRef<[u8]>>(
-    contig: &[u8],
-    pos: u64,
-    reference: &[u8],
-    alts: &[S],
-    (first, last): (i64, i64),
-) -> bool {
-    alts.iter().map(AsRef::as_ref).all(|alt| {
-        if length_change(reference, alt).is_none_or(|delta| delta == 0) {
-            return true;
-        }
-        comparison_span(contig, pos, reference, alt, (first, last))
-            .is_some_and(|(start, end)| start as i64 > first && end as i64 <= last)
-    })
-}
-
-/// Chooses the shortest existing ALT tract window covering every length change, then the
-/// leftmost on a tie. This is independent of ALT order and never enlarges the pileup window.
-fn annotation_tract<S: AsRef<[u8]>>(
-    contig: &[u8],
-    pos: u64,
-    reference: &[u8],
-    alts: &[S],
-    options: &PileupOptions,
-) -> Option<RepeatTract> {
-    alts.iter()
-        .filter_map(|alt| tract_of_record(contig, pos, reference, std::slice::from_ref(alt)))
-        .filter(|tract| {
-            changes_within_anchors(
-                contig,
-                pos,
-                reference,
-                alts,
-                tract_window(tract, options.flank).0,
-            )
-        })
-        .min_by_key(|tract| (tract.length(), tract.start, tract.end))
-}
-
-/// The 0-based, half-open reference span of the change of an alternate allele `alt` with a
-/// length change, of a record at 1-based `pos` with `reference`: its own repeat tract for a
-/// pure insertion or deletion (perhaps empty), its deleted bases for a complex allele; or `None`
-/// if `pos` is 0.
-fn change_span(contig: &[u8], pos: u64, reference: &[u8], alt: &[u8]) -> Option<(u64, u64)> {
-    let p0 = pos.checked_sub(1)?;
-    Some(match tract_of_record(contig, pos, reference, &[alt]) {
-        Some(tract) => (tract.start, tract.end),
-        None => {
-            let (offset, deleted, _) = trim_alleles(reference, alt);
-            let start = p0 + offset as u64;
-            (start, start + deleted.len() as u64)
-        }
-    })
-}
-
-/// The annotation comparison span, including indel-component rotations up to the first placement
-/// outside either anchor. Those out-of-anchor bounds let `reads_every_alt` reject ambiguity
-/// before the comparison templates are clipped, without scanning an arbitrarily long repeat.
-/// Equivalent rotations can lie outside the tract span, including when an insertion cannot
-/// seed a complete motif.
-/// This extends only the bases compared, not the anchors or the pileup's eligibility span.
-fn comparison_span(
-    contig: &[u8],
-    pos: u64,
-    reference: &[u8],
-    alt: &[u8],
-    (first, last): (i64, i64),
-) -> Option<(u64, u64)> {
-    let (beg, end) = change_span(contig, pos, reference, alt)?;
-    let (offset, deleted, inserted) = trim_alleles(reference, alt);
-    let length = deleted.len().abs_diff(inserted.len());
-    if length == 0 {
-        return Some((beg, end));
-    }
-    // A complex allele can place its length-changing component at either edge of its
-    // substitutions. Beyond the trimmed span, its prefix/suffix gives the rotating bases.
-    // The complete allele sequence is still checked, not just this component's length.
-    let longer = if inserted.len() > deleted.len() { inserted } else { deleted };
-    let (left_unit, right_unit) = (&longer[..length], &longer[longer.len() - length..]);
-    let at = pos - 1 + offset as u64;
-    let mut left = at;
-    while left as i64 > first && left > 0 {
-        let phase = length - 1 - ((at - left) % length as u64) as usize;
-        if !contig
-            .get((left - 1) as usize)
-            .is_some_and(|b| b.eq_ignore_ascii_case(&left_unit[phase]))
-        {
-            break;
-        }
-        left -= 1;
-    }
-    let deleted_end = at + deleted.len() as u64;
-    let mut right = deleted_end;
-    while right as i64 <= last && right < contig.len() as u64 {
-        let phase = ((right - deleted_end) % length as u64) as usize;
-        if !contig.get(right as usize).is_some_and(|b| b.eq_ignore_ascii_case(&right_unit[phase])) {
-            break;
-        }
-        right += 1;
-    }
-    Some((beg.min(left), end.max(right)))
 }
 
 /// The reads counted at one site so far.
@@ -986,61 +496,49 @@ impl Accumulator {
     }
 }
 
-/// The allele a read supports at a site, as the pileup counts it and as the read annotations sum
-/// it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ReadAllele {
-    /// The allele the pileup counts ([`REF`], [`ALT`] or [`OTHER`]): an indel's by its length.
-    counted: usize,
-    /// The allele the read annotations sum, when [`allele_of`] is asked for it (else
-    /// `counted`): `counted`, but [`OTHER`] for an indel read without the bases of the allele of
-    /// its length (or, without a length change, of the same-length allele its substituted bases
-    /// are) across the tract (see [`IndelBases`]), for an indel read that skips reference (`N`)
-    /// between its anchors, and for a read without bases (SEQ `*`), whose allele is not known.
-    summed: usize,
-}
-
-impl ReadAllele {
-    /// The same allele for the counts and the sums.
-    fn both(allele: usize) -> ReadAllele {
-        ReadAllele { counted: allele, summed: allele }
-    }
-}
-
-/// The allele a read supports at a site, or `None` if it does not cover the site (a substituted
-/// base deleted, not aligned or below the base quality; an indel tract the read does not span
-/// with its flanks). With `summed`, its allele in the read annotations' sums too (see
-/// [`ReadAllele::summed`]); without, the indel's bases are not compared. `resolved`, when given,
-/// has the read's '=' bases resolved against the reference, for the sums only.
+/// The allele a read supports at a site ([`REF`], [`ALT`] or [`OTHER`]: an indel's by its length),
+/// or `None` if it does not cover the site (a substituted base deleted, not aligned or below the
+/// base quality; an indel tract the read does not span with its flanks). The read's literal SEQ
+/// bases are compared (a `=` is a mismatch).
 fn allele_of(
     site: &Site,
     record: &rust_htslib::bam::Record,
     cigar: &[rust_htslib::bam::record::Cigar],
     options: &PileupOptions,
-    summed: bool,
-    resolved: Option<&rust_htslib::bam::Record>,
-) -> Option<ReadAllele> {
-    if let Some(resolved) = resolved {
-        let counted = allele_of_sequence(site, record, cigar, options, false);
-        let annotated = allele_of_sequence(site, resolved, cigar, options, true);
-        // A SNP read of '=' was OTHER in the pileup; resolving it must change only the sums.
-        return counted.map(|allele| ReadAllele {
-            counted: allele.counted,
-            summed: annotated.map_or(OTHER, |allele| allele.summed),
-        });
+) -> Option<usize> {
+    match &site.kind {
+        SiteKind::Snp(substitutions) => substitutions.allele_of(record, cigar, options),
+        SiteKind::Indel { first, last, flank, length, deltas, same_length } => {
+            let (_, _, observed) = anchored_length(cigar, record.pos(), *first, *last, *flank)?;
+            let delta = observed - length;
+            if delta == 0 {
+                match same_length.as_ref().map(|s| s.allele_of(record, cigar, options)) {
+                    None => Some(REF),
+                    Some(allele) => allele,
+                }
+            } else if deltas.contains(&delta) {
+                Some(ALT)
+            } else {
+                Some(OTHER)
+            }
+        }
     }
-    allele_of_sequence(site, record, cigar, options, summed)
 }
 
-/// Resolves BAM SEQ '=' only where a query base is aligned to a FASTA base. Inserted or
-/// soft-clipped '=' has no aligned reference base and remains a literal mismatch, not a wildcard.
+/// The bases of a read (upper case), with BAM SEQ '=' resolved where a query base is aligned to a
+/// FASTA base. Inserted or soft-clipped '=' has no aligned reference base and remains a literal
+/// mismatch, not a wildcard.
 fn resolve_reference_bases(
     record: &rust_htslib::bam::Record,
     cigar: &[rust_htslib::bam::record::Cigar],
     contig: &[u8],
-) -> rust_htslib::bam::Record {
-    use rust_htslib::bam::record::{Cigar, CigarString};
+) -> Vec<u8> {
+    use rust_htslib::bam::record::Cigar;
     let mut bases = record.seq().as_bytes();
+    if !bases.contains(&b'=') {
+        bases.make_ascii_uppercase();
+        return bases;
+    }
     let (mut reference, mut query) = (record.pos(), 0usize);
     for op in cigar {
         match *op {
@@ -1051,7 +549,7 @@ fn resolve_reference_bases(
                             .ok()
                             .and_then(|at| contig.get(at))
                     {
-                        bases[query + offset] = base.to_ascii_uppercase();
+                        bases[query + offset] = *base;
                     }
                 }
                 reference += i64::from(len);
@@ -1062,83 +560,15 @@ fn resolve_reference_bases(
             Cigar::HardClip(_) | Cigar::Pad(_) => {}
         }
     }
-    let mut resolved = record.clone();
-    resolved.set(record.qname(), Some(&CigarString(cigar.to_vec())), &bases, record.qual());
-    resolved
-}
-
-/// Classifies a read using its literal SEQ bases. Annotation callers resolve '=' first, while
-/// standalone pileup retains its original classification.
-fn allele_of_sequence(
-    site: &Site,
-    record: &rust_htslib::bam::Record,
-    cigar: &[rust_htslib::bam::record::Cigar],
-    options: &PileupOptions,
-    summed: bool,
-) -> Option<ReadAllele> {
-    let allele = match &site.kind {
-        SiteKind::Snp(substitutions) => {
-            substitutions.allele_of(record, cigar, options).map(ReadAllele::both)
-        }
-        SiteKind::Indel { first, last, flank, length, alts, same_length } => {
-            let (first_query, last_query, observed) =
-                anchored_length(cigar, record.pos(), *first, *last, *flank)?;
-            let delta = observed - length;
-            // The sums' allele, by the bases, of a read the counts read by its length.
-            debug_assert!(!summed || alts.bases.is_some(), "the sums' site holds no bases");
-            let by_bases = |counted: usize| -> ReadAllele {
-                let summed = match alts.bases.as_ref().filter(|_| summed) {
-                    Some(bases) => bases.summed(
-                        record,
-                        cigar,
-                        (*first, *last),
-                        (first_query, last_query),
-                        delta,
-                        options,
-                    ),
-                    None => counted,
-                };
-                ReadAllele { counted, summed }
-            };
-            if delta == 0 {
-                match same_length.as_ref().map(|s| s.allele_of(record, cigar, options)) {
-                    // A reference read has the reference's bases across the tract too (they hold
-                    // the substituted bases).
-                    Some(Some(REF)) | None => Some(by_bases(REF)),
-                    // A same-length alternate's read has its bases across the tract too, with no
-                    // indel among them.
-                    Some(Some(ALT)) => {
-                        let summed = match alts.bases.as_ref().filter(|_| summed) {
-                            Some(bases) => bases.summed_same_length(
-                                record,
-                                cigar,
-                                (*first, *last),
-                                (first_query, last_query),
-                                options,
-                            ),
-                            None => ALT,
-                        };
-                        Some(ReadAllele { counted: ALT, summed })
-                    }
-                    Some(allele) => allele.map(ReadAllele::both),
-                }
-            } else if !alts.has_delta(delta) {
-                Some(ReadAllele::both(OTHER))
-            } else {
-                Some(by_bases(ALT))
-            }
-        }
-    }?;
-    // A read without bases has a length change, but no allele that its bases would tell.
-    let unknown = summed && record.seq_len() == 0;
-    Some(if unknown { ReadAllele { summed: OTHER, ..allele } } else { allele })
+    bases.make_ascii_uppercase();
+    bases
 }
 
 /// A record to measure reads at: its pileup site, its read annotations, or both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Target {
-    /// The site reads are counted at by allele, or `None` if the record's alleles cannot be read
-    /// (see [`Site::of_record`]).
+    /// The site reads are counted at by allele, or `None` if the pileup cannot read the record's
+    /// alleles (see [`Site::of_record`]).
     site: Option<Site>,
     /// The read annotations to measure, or `None` if they are not measured.
     annotated: Option<Annotated>,
@@ -1150,40 +580,22 @@ struct Annotated {
     /// The 0-based, half-open span a read must overlap to be counted: the record's REF with the
     /// settings' flank on each side, clipped to the physical contig.
     span: (i64, i64),
-    /// How the alleles of the counted reads are read.
-    alleles: AnnotatedAlleles,
-}
-
-/// How the allele sums of a record's read annotations read a read's allele. The sums are of the
-/// reference and of the alternate alleles the genotype calls (see [`counts_allele`]: ReblockGVCF
-/// keeps `AS_RAW_MQ` for these alleles only), where the pileup counts every alternate allele. A
-/// read of an alternate allele not called is in neither sum (GATK gives it to that allele, which
-/// ReblockGVCF drops), even where it has the reference's bases at the called alleles' positions.
-/// A record without a pileup site (an indel record without a pure insertion or deletion allele)
-/// has no sums, as a read of an alternate it cannot read could not be told apart from a called
-/// one; so has a record for which no annotation window covers every alternate allele's change
-/// (see [`annotation_tract`] and [`Site::reads_every_alt`]). The sums also check an indel read's bases across the tract where
-/// the pileup counts read its length alone (see [`IndelAlleles`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum AnnotatedAlleles {
-    /// Reuses the pileup site: every ALT is called and the selected annotation window matches.
-    AsCounted,
-    /// Uses an independently selected site with only called alternates (see [`Site::of_called`]);
-    /// a read of an uncalled alternate is other. This may use a different window from the pileup.
-    Called(Site),
-    /// Not at all: the alleles cannot be read from a read.
-    Unread,
+    /// The candidate alleles a counted read's allele is read from, or `None` if the record's
+    /// alleles are not read (its equivalence window is too long; see
+    /// [`crate::haplotype_alleles::MAX_WINDOW`]). The sums are of the reference and of the
+    /// alternate alleles the genotype calls (see [`counts_allele`]: ReblockGVCF keeps `AS_RAW_MQ`
+    /// for these alleles only); a read of an uncalled alternate is in neither sum.
+    alleles: Option<HaplotypeAlleles>,
 }
 
 impl Annotated {
-    /// The read annotations of a record at 1-based `pos`, whose pileup site is `site`.
+    /// The read annotations of a record at 1-based `pos` whose genotype calls `called`.
     fn of_record<S: AsRef<[u8]>>(
         contig: &[u8],
         pos: u64,
         reference: &[u8],
         alts: &[S],
         called: CalledAlts,
-        site: Option<&Site>,
         options: &PileupOptions,
     ) -> Annotated {
         let (start, flank) = ((pos - 1) as i64, options.flank as i64);
@@ -1191,49 +603,14 @@ impl Annotated {
             (start - flank).max(0),
             (start + reference.len() as i64 + flank).min(contig.len() as i64),
         );
-        let n_alts = u32::try_from(alts.len()).unwrap_or(u32::MAX);
-        let all_called = (1..=n_alts).all(|index| counts_allele(called, index));
-        // Preserve the existing admission rule: both the record and its called alleles must
-        // have a usable site. A window chosen from another ALT does not admit a new record type.
-        let readable = site.is_some()
-            && (all_called || {
-                let counted: Vec<&[u8]> = (1..)
-                    .zip(alts)
-                    .filter(|&(index, _)| counts_allele(called, index))
-                    .map(|(_, alt)| alt.as_ref())
-                    .collect();
-                Site::of_record(contig, pos, reference, &counted, options).is_some()
-            });
-        let by_site = |tract: Option<&RepeatTract>| {
-            Site::of_called(
-                contig,
-                pos,
-                reference,
-                alts,
-                |index| counts_allele(called, index),
-                options,
-                tract,
-            )
-            .filter(|site| site.reads_every_alt(contig, pos, reference, alts))
-            .map_or(AnnotatedAlleles::Unread, AnnotatedAlleles::Called)
-        };
-        let alleles = match site.filter(|_| readable) {
-            None => AnnotatedAlleles::Unread,
-            Some(Site { kind: SiteKind::Indel { first, last, .. }, .. }) => {
-                match annotation_tract(contig, pos, reference, alts, options) {
-                    Some(tract)
-                        if all_called
-                            && tract_window(&tract, options.flank).0 == (*first, *last) =>
-                    {
-                        AnnotatedAlleles::AsCounted
-                    }
-                    Some(tract) => by_site(Some(&tract)),
-                    None => AnnotatedAlleles::Unread,
-                }
-            }
-            Some(_) if all_called => AnnotatedAlleles::AsCounted,
-            Some(_) => by_site(None),
-        };
+        let alleles = HaplotypeAlleles::of_record(
+            contig,
+            pos,
+            reference,
+            alts,
+            |index| counts_allele(called, index),
+            options.flank,
+        );
         Annotated { span, alleles }
     }
 }
@@ -1241,12 +618,6 @@ impl Annotated {
 impl Target {
     /// The target of a record at 1-based `pos`: its pileup site and, with the alternate alleles
     /// its genotype calls (`called`), its read annotations; or `None` if it has neither.
-    ///
-    /// The alleles' bases (see [`IndelBases`]) are held only by the site the annotations' sums
-    /// read: the pileup site when all ALTs are called and its window is selected
-    /// ([`AnnotatedAlleles::AsCounted`]), else the independent annotation site
-    /// ([`AnnotatedAlleles::Called`]); the pileup counts read
-    /// an indel read's length alone.
     fn of_record<S: AsRef<[u8]>>(
         contig: &[u8],
         pos: u64,
@@ -1256,33 +627,9 @@ impl Target {
         options: &PileupOptions,
     ) -> Option<Target> {
         let site = Site::of_record(contig, pos, reference, alts, options);
-        let Some(called) = called else {
-            return site.map(|site| Target { site: Some(site), annotated: None });
-        };
-        let mut annotated =
-            Annotated::of_record(contig, pos, reference, alts, called, site.as_ref(), options);
-        let site = match site {
-            Some(site) if annotated.alleles == AnnotatedAlleles::AsCounted => {
-                let tract = tract_of_record(contig, pos, reference, alts);
-                match Site::of_called(
-                    contig,
-                    pos,
-                    reference,
-                    alts,
-                    |_| true,
-                    options,
-                    tract.as_ref(),
-                ) {
-                    Some(with_bases) => Some(with_bases),
-                    None => {
-                        annotated.alleles = AnnotatedAlleles::Unread;
-                        Some(site)
-                    }
-                }
-            }
-            site => site,
-        };
-        Some(Target { site, annotated: Some(annotated) })
+        let annotated = called
+            .map(|called| Annotated::of_record(contig, pos, reference, alts, called, options));
+        (site.is_some() || annotated.is_some()).then_some(Target { site, annotated })
     }
 
     /// The 0-based, half-open span holding every read measured at the target.
@@ -1318,7 +665,7 @@ fn measure_targets(
         alleles_read: target
             .annotated
             .as_ref()
-            .is_some_and(|annotated| annotated.alleles != AnnotatedAlleles::Unread),
+            .is_some_and(|annotated| annotated.alleles.is_some()),
         ..MapqSums::default()
     };
     let mut counting = Counting {
@@ -1350,8 +697,9 @@ struct Counting<'a> {
 #[derive(Default)]
 struct AlleleReadCache {
     cigar: Option<rust_htslib::bam::record::CigarStringView>,
-    /// Uninitialized until annotations need the sequence; `None` means it contains no '='.
-    resolved: std::cell::OnceCell<Option<rust_htslib::bam::Record>>,
+    /// The read's bases with '=' resolved (see [`resolve_reference_bases`]), decoded when the
+    /// read annotations first read its allele.
+    bases: std::cell::OnceCell<Vec<u8>>,
 }
 
 impl SweepSites for Counting<'_> {
@@ -1374,7 +722,7 @@ impl SweepSites for Counting<'_> {
         (start, end): (i64, i64),
         cache: &mut Self::ReadCache,
     ) {
-        let cigar = &mut cache.cigar;
+        let AlleleReadCache { cigar, bases } = cache;
         let target = &self.targets[i];
         let (accumulator, sums) = &mut self.measured[i];
         let mapq = record.mapq();
@@ -1401,44 +749,28 @@ impl SweepSites for Counting<'_> {
             accumulator.n_reads += 1;
             !accumulator.is_full()
         };
-        let sum_alleles = annotated.map(|annotated| {
+        let alleles = annotated.and_then(|annotated| {
             sums.add(mapq);
-            &annotated.alleles
+            annotated.alleles.as_ref()
         });
-        if record.cigar_len() == 0 {
+        // Neither the counts nor the sums read this read's allele (e.g. a full site and a MAPQ
+        // below the annotations').
+        if record.cigar_len() == 0 || !(counted || alleles.is_some()) {
             return;
         }
-        let mut allele_at = |site: &Site, summed: bool| {
-            let cigar = cigar.get_or_insert_with(|| record.cigar());
-            let resolved = summed
-                .then(|| {
-                    cache.resolved.get_or_init(|| {
-                        (0..record.seq_len())
-                            .any(|query| record.seq()[query] == b'=')
-                            .then(|| resolve_reference_bases(record, cigar, self.contig))
-                    })
-                })
-                .and_then(Option::as_ref);
-            allele_of(site, record, cigar, self.options, summed, resolved)
-        };
-        // The site's allele is read once, for the counts and (when every allele is called) the
-        // sums.
-        let as_counted = matches!(sum_alleles, Some(AnnotatedAlleles::AsCounted));
-        let allele =
-            site.filter(|_| counted || as_counted).and_then(|site| allele_at(site, as_counted));
-        if let (true, Some(allele)) = (counted, allele) {
-            accumulator.counts[allele.counted][self.options.bin(mapq)] += 1;
+        let cigar = cigar.get_or_insert_with(|| record.cigar());
+        if let Some(site) = site.filter(|_| counted)
+            && let Some(allele) = allele_of(site, record, cigar, self.options)
+        {
+            accumulator.counts[allele][self.options.bin(mapq)] += 1;
         }
-        let sum_allele = match sum_alleles {
-            Some(AnnotatedAlleles::AsCounted) => allele,
-            Some(AnnotatedAlleles::Called(called)) => allele_at(called, true),
-            Some(AnnotatedAlleles::Unread) | None => None,
-        }
-        .map(|allele| allele.summed);
-        match sum_allele {
-            Some(REF) => sums.add_allele(mapq, false),
-            Some(ALT) => sums.add_allele(mapq, true),
-            _ => {}
+        if let Some(alleles) = alleles {
+            let bases = bases.get_or_init(|| resolve_reference_bases(record, cigar, self.contig));
+            match alleles.sum_of(record, bases, cigar, self.contig, self.options.min_base_quality) {
+                Some(Sum::Ref) => sums.add_allele(mapq, false),
+                Some(Sum::Alt) => sums.add_allele(mapq, true),
+                Some(Sum::Neither) | None => {}
+            }
         }
     }
 }
@@ -2121,26 +1453,21 @@ mod tests {
         assert_eq!(site.kind, SiteKind::Snp(substitutions(&[119, 120], "CG", &["CT", "AG"])));
         assert_eq!(site.span, (119, 121));
         // A deletion and insertion with their deltas; a complex record is skipped.
-        let deltas = |alts: &IndelAlleles| -> Vec<i64> {
-            // A pileup-only site holds no bases.
-            assert_eq!(alts.bases, None);
-            alts.deltas.clone()
-        };
-        let Some(Site { kind: SiteKind::Indel { alts, length, same_length, .. }, .. }) =
+        let Some(Site { kind: SiteKind::Indel { deltas, length, same_length, .. }, .. }) =
             Site::of_record(contig, 80, b"CAA", &["C", "CA", "CAAA"], &options)
         else {
             panic!("not an indel")
         };
-        assert_eq!((deltas(&alts), length, same_length), (vec![-2, -1, 1], 10, None));
+        assert_eq!((deltas, length, same_length), (vec![-2, -1, 1], 10, None));
         // An indel record with a same-length alternate (as HaplotypeCaller writes at 1/2 sites).
         for (reference, alts) in [(&b"CA"[..], ["C", "TA"]), (b"C", ["T", "CA"])] {
-            let Some(Site { kind: SiteKind::Indel { alts, same_length, .. }, span }) =
+            let Some(Site { kind: SiteKind::Indel { deltas, same_length, .. }, span }) =
                 Site::of_record(contig, 80, reference, &alts, &options)
             else {
                 panic!("not an indel")
             };
             let delta = if reference.len() == 2 { -1 } else { 1 };
-            assert_eq!(deltas(&alts), vec![delta]);
+            assert_eq!(deltas, vec![delta]);
             assert_eq!(same_length, Some(substitutions(&[79], "C", &["T"])));
             assert_eq!(span, (75, 95));
         }
@@ -2318,16 +1645,17 @@ mod tests {
                         alleles_read: true,
                     })
                 ),
-                // Totals only: the reads over the SNP with MAPQ from 20, and those left of it.
+                // No pileup row, but the reads over the SNP with MAPQ from 20, and those left of
+                // it, all have the reference's haplotype over the complex allele's window.
                 (
                     100,
                     false,
                     Some(MapqSums {
                         n_reads: 8,
                         sum_sq: 4 * sq(60) + sq(20) + sq(30) + sq(60) + sq(40),
-                        ref_sum_sq: 0,
+                        ref_sum_sq: 4 * sq(60) + sq(20) + sq(30) + sq(60) + sq(40),
                         alt_sum_sq: 0,
-                        alleles_read: false,
+                        alleles_read: true,
                     })
                 ),
                 // Not the reads below MAPQ 20, the duplicate, the supplementary alignment, the
@@ -2346,8 +1674,8 @@ mod tests {
                 ),
             ]
         );
-        // The record whose alleles cannot be read has no counts; the SNP's are the pileup's, at
-        // any MAPQ and over the SNP alone.
+        // The record without a pileup site has no counts; the SNP's are the pileup's, at any
+        // MAPQ and over the SNP alone.
         assert_eq!((sites[1].row.n_reads, sites[1].row.counts), (0, [[0; 3]; 3]));
         assert_eq!(sites[2].row.n_reads, 9);
         assert_eq!(sites[2].row.counts, [[1, 1, 2], [0, 0, 3], [0, 0, 1]]);
@@ -2541,8 +1869,9 @@ mod tests {
 
     /// A read of a called insertion's length is in the ALT sum only if it has the inserted bases
     /// across the tract, where the pileup counts it by its length: in `A>T,AT` called `0/2`, and
-    /// in `A>AT` called `0/1`, a read inserting `A` (`AA`, not `AT`), or a `T` further along the
-    /// A10 tract, counts towards the depth only.
+    /// in `A>AT` called `0/1`, a read inserting `A` (`AA`, not `AT`) is one edit from REF and from
+    /// `AT`, and counts towards the depth only. A read inserting a `T` further along the A10 tract
+    /// is one edit from REF and two from `AT`, so its nearest allele is REF.
     #[rstest::rstest]
     #[case::with_a_snp("chr1\t81\t.\tA\tT,AT\t50\tPASS\t.\tGT\t0/2")]
     #[case::alone("chr1\t81\t.\tA\tAT\t50\tPASS\t.\tGT\t0/1")]
@@ -2558,7 +1887,7 @@ mod tests {
                 ("t_later", 50, "34M1I36M", &t_later, 50),
             ],
         );
-        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (4, 400, 900));
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (4, 400 + 2500, 900));
         assert!(sums.alleles_read);
         // The pileup counts every read of the insertion's length.
         assert_eq!(counts, [[0, 0, 1], [0, 0, 3], [0; 3]]);
@@ -2595,11 +1924,10 @@ mod tests {
         assert_eq!(counts, [[0; 3], [0, 0, 4], [0; 3]]);
     }
 
-    /// A called allele's bases are cut to the anchors where the record's REF reaches past them:
-    /// in `C G7 A4 > C G7 A3` the REF starts more than the flank before the A4 tract, and in
-    /// `C A4 G10 > C A3 G10` it ends more than the flank after it. A read of the called deletion
-    /// is in the ALT sum; a read of its length with another base inside the anchors is in
-    /// neither.
+    /// A long REF is read across its whole span: in `C G7 A4 > C G7 A3` the REF starts more than
+    /// the flank before the A4 tract, and in `C A4 G10 > C A3 G10` it ends more than the flank
+    /// after it. A read of the called deletion is in the ALT sum, as is a read of its length with
+    /// another base inside the anchors (one edit from the deletion, two from REF).
     #[rstest::rstest]
     #[case::ref_before_the_tract(
         format!("{}CGGGGGGGAAAA{}", "CGTC".repeat(20), "CTCG".repeat(20)),
@@ -2615,7 +1943,7 @@ mod tests {
         81,
         87
     )]
-    fn called_bases_are_cut_to_the_anchors(
+    fn long_refs_are_read_across_their_whole_span(
         #[case] reference: String,
         #[case] ref_allele: &str,
         #[case] alt_allele: &str,
@@ -2638,12 +1966,13 @@ mod tests {
             &record,
             &[("called", 50, &cigar, &called, 30), ("other", 50, &cigar, &other, 40)],
         );
-        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (2, 0, 900));
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (2, 0, 900 + 1600));
         assert_eq!(counts, [[0; 3], [0, 0, 2], [0; 3]]);
     }
 
     /// A complex allele with a length change is matched by its bases too: in `CA>C,GTT` called
-    /// `1/2`, a read of `GTT` is in the ALT sum, and a read inserting another base is in neither.
+    /// `1/2`, a read of `GTT` is in the ALT sum, and a read inserting a `C` in the A10 tract is
+    /// one edit from REF, two from `C` and more from `GTT`, so its nearest allele is REF.
     #[test]
     fn a_complex_allele_is_matched_by_its_bases() {
         let record = "chr1\t80\t.\tCA\tC,GTT\t50\tPASS\t.\tGT\t1/2";
@@ -2652,22 +1981,30 @@ mod tests {
             record,
             &[("gtt", 50, "31M1I39M", &gtt, 30), ("c", 50, "31M1I39M", &inserted(81, "C"), 40)],
         );
-        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (2, 0, 900));
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (2, 1600, 900));
         assert_eq!(counts, [[0; 3], [0, 0, 2], [0; 3]]);
     }
 
-    /// A read's length change must lie in the span, flank by flank: in `CA>C` called `0/1` at
-    /// the A10 tract, a read inserting a G in the left flank, deleting an A of the tract and
-    /// deleting a base of the right flank has the called length change and the called bases over
-    /// the span, but is in neither sum.
+    /// A read's indels in the flanks are edits too: in `CA>C` called `0/1` at the A10 tract, a
+    /// read deleting an A of the tract, inserting a G in the left flank and deleting a base of the
+    /// right flank (its length changes cancel out) matches no allele, but is two edits from the A
+    /// deletion and three from REF, so its nearest allele is the deletion. With another base
+    /// deleted from the right flank, it is three edits from the deletion too, and in neither sum.
     #[test]
-    fn indels_that_cancel_out_across_the_flanks_are_in_neither_sum() {
+    fn indels_in_the_flanks_are_edits() {
         let record = "chr1\t80\t.\tCA\tC\t50\tPASS\t.\tGT\t0/1";
         let r = reference();
         let bases = format!("{}G{}{}{}", &r[50..77], &r[77..80], &r[81..92], &r[93..120]);
-        let (sums, counts) = sums_at(record, &[("both", 50, "27M1I3M1D11M1D27M", &bases, 30)]);
-        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (1, 0, 0));
-        assert_eq!(counts, [[0; 3], [0, 0, 1], [0; 3]]);
+        let three = format!("{}G{}{}{}", &r[50..77], &r[77..80], &r[81..92], &r[94..120]);
+        let (sums, counts) = sums_at(
+            record,
+            &[
+                ("two", 50, "27M1I3M1D11M1D27M", &bases, 30),
+                ("three", 50, "27M1I3M1D11M2D26M", &three, 40),
+            ],
+        );
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (2, 0, 900));
+        assert_eq!(counts, [[0; 3], [0, 0, 1], [0, 0, 1]]);
     }
 
     /// The span's left edge is the read's base just before it: where the record's REF starts
@@ -2727,11 +2064,12 @@ mod tests {
         assert_eq!(counts, [[0; 3]; 3]);
     }
 
-    /// A read's indel must lie in the span the bases are compared over, not between it and an
-    /// anchor: in `CA>C` called `0/1` on A5 T A4 (the A5 tract and its anchors reach into the
-    /// A4), a read deleting the T, or an A of the A4, has the called length, but not its bases.
+    /// A read's indel between the window and an anchor changes its bases: in `CA>C` called `0/1`
+    /// on A5 T A4 (the A5 tract's anchors reach into the A4), a read deleting the T is one edit
+    /// from REF and from the A deletion, so in neither sum, and a read deleting an A of the A4 is
+    /// one edit from REF and two from the A deletion, so its nearest allele is REF.
     #[test]
-    fn an_indel_between_the_span_and_an_anchor_is_in_neither_sum() {
+    fn an_indel_between_the_window_and_an_anchor_is_another_allele() {
         let reference = format!("{}AAAAATAAAA{}", "CGTC".repeat(20), "GCTG".repeat(20));
         let record = "chr1\t80\t.\tCA\tC\t50\tPASS\t.\tGT\t0/1";
         let deleted = |at: usize| format!("{}{}", &reference[50..at], &reference[at + 1..120]);
@@ -2745,7 +2083,7 @@ mod tests {
                 ("a4", 50, "37M1D32M", &a4, 50),
             ],
         );
-        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (3, 0, 900));
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (3, 2500, 900));
         // The pileup counts each of them by its length.
         assert_eq!(counts, [[0; 3], [0, 0, 3], [0; 3]]);
     }
@@ -2861,10 +2199,10 @@ mod tests {
     #[case::insertion_left(false, "GCC", -2, 5, 2500)]
     #[case::deletion_right(true, "GA", 1, 5, 2500)]
     #[case::deletion_left(true, "GCC", -2, 5, 2500)]
-    #[case::indistinguishable_rotation(false, "GA", 1, 1, 0)]
-    #[case::just_wide_enough(false, "GA", 1, 2, 2500)]
-    #[case::left_indistinguishable(false, "GCC", -2, 1, 0)]
-    #[case::left_wide_enough(false, "GCC", -2, 2, 2500)]
+    #[case::narrow_flank(false, "GA", 1, 1, 2500)]
+    #[case::two_flank(false, "GA", 1, 2, 2500)]
+    #[case::left_narrow_flank(false, "GCC", -2, 1, 2500)]
+    #[case::left_two_flank(false, "GCC", -2, 2, 2500)]
     fn rotated_indel_placements_have_the_same_annotation(
         #[case] deletion: bool,
         #[case] motif: &str,
@@ -2916,7 +2254,7 @@ mod tests {
         assert_eq!(sites.len(), 1);
         let sums = sites[0].mapq.unwrap();
         assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (2, 0, alt_sum));
-        assert_eq!(sums.alleles_read, alt_sum > 0);
+        assert!(sums.alleles_read);
         if flank > 1 {
             assert_eq!(sites[0].row.counts, [[0; 3], [0, 0, 2], [0; 3]]);
         }
@@ -2930,8 +2268,10 @@ mod tests {
         assert_eq!(sites[0].row, pileup[0]);
     }
 
+    /// An uncalled alternate does not hide a called one whose haplotype differs: in `C>CT,CGA`
+    /// called `0/1` with a flank of 1, a read inserting `T` is `CT`.
     #[test]
-    fn an_indistinguishable_uncalled_rotation_disables_allele_sums() {
+    fn an_uncalled_alternate_does_not_hide_the_called_one() {
         let dir = TempDir::new().unwrap();
         let bases = inserted(61, "T");
         let fixture = fixture(
@@ -2942,8 +2282,11 @@ mod tests {
         let options: ReadAnnotationOptions = "flank1".parse().unwrap();
         let sites = measure_annotations(&fixture.inputs(), &["chr1"], &options).unwrap();
         let sums = sites[0].mapq.unwrap();
-        assert_eq!((sums.n_reads, sums.sum_sq, sums.ref_sum_sq, sums.alt_sum_sq), (1, 1600, 0, 0));
-        assert!(!sums.alleles_read);
+        assert_eq!(
+            (sums.n_reads, sums.sum_sq, sums.ref_sum_sq, sums.alt_sum_sq),
+            (1, 1600, 0, 1600)
+        );
+        assert!(sums.alleles_read);
         let pileup = measure_pileup(
             &fixture.inputs(),
             &["chr1"],
@@ -3097,11 +2440,11 @@ mod tests {
         assert_eq!(sites[0].row, pileup[0]);
     }
 
-    /// An indel record without a pure insertion or deletion allele has no pileup row, and no
-    /// allele sums, though its called alleles could be read: in `CA>GTT,GA` called `0/2`, a `GTT`
-    /// read has the `G` of `GA`, and read by `GA`'s bases alone would be in the ALT sum.
+    /// An indel record without a pure insertion or deletion allele has no pileup row, but its
+    /// alleles are read by their haplotypes: in `CA>GTT,GA` called `0/2`, a `GTT` read has the `G`
+    /// of `GA`, but is `GTT`, uncalled, and in neither sum.
     #[test]
-    fn a_record_with_an_alternate_that_cannot_be_read_has_no_allele_sums() {
+    fn a_record_without_a_pure_indel_allele_has_allele_sums() {
         let record = "chr1\t80\t.\tCA\tGTT,GA\t50\tPASS\t.\tGT\t0/2";
         let (same, ga) = (edited(50, 120, &[]), edited(50, 120, &[(79, b'G')]));
         let gtt = format!("{}GTT{}", edited(50, 79, &[]), edited(81, 120, &[]));
@@ -3113,18 +2456,17 @@ mod tests {
                 ("gtt", 50, "31M1I39M", &gtt, 40),
             ],
         );
-        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (3, 0, 0));
-        assert!(!sums.alleles_read);
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (3, 400, 900));
+        assert!(sums.alleles_read);
         assert_eq!(counts, [[0; 3]; 3]);
     }
 
-    /// A called indel allele is read across its own repeat tract, not the record's first: in
-    /// `CAAAAGT>CAAAGT,CAAAA` (an A deleted from an A4 run, and a GT from the GT6 run after it)
-    /// called `0/2`, a read with the last GT deleted, beyond the A run's flank, has the called
-    /// allele, as does a read with a TG deleted inside the run (the same bases), and a read with
-    /// an A deleted has neither.
+    /// The window takes in every ALT's run: in `CAAAAGT>CAAAGT,CAAAA` (an A deleted from an A4
+    /// run, and a GT from the GT6 run after it) called `0/2`, a read with the last GT deleted
+    /// has the called allele, as does a read with a TG deleted inside the run (the same bases),
+    /// and a read with an A deleted (the uncalled ALT) is in neither sum.
     #[test]
-    fn a_called_indel_is_read_across_its_own_tract() {
+    fn a_called_indel_is_read_across_its_whole_run() {
         let reference = format!("{}AAAA{}{}", "CGTC".repeat(20), "GT".repeat(6), "CATG".repeat(20));
         let record = "chr1\t80\t.\tCAAAAGT\tCAAAGT,CAAAA\t50\tPASS\t.\tGT\t0/2";
         let bases = |ranges: &[(usize, usize)]| -> String {
@@ -3170,10 +2512,12 @@ mod tests {
         assert_eq!(counts, [[0; 3], [0, 0, 4], [0; 3]]);
     }
 
-    /// A read of the reference's length is in the REF sum only if it has the reference's bases
-    /// across the tract, with no indel among them: in `CA>C` at the A10 tract, a read deleting
-    /// the first A and inserting a T (or an A) further along is in neither sum. A low-quality
-    /// base matches any. The pileup counts all of them as the reference.
+    /// A read of the reference's length is in the REF sum by its bases between the anchors,
+    /// whatever its CIGAR: in `CA>C` at the A10 tract, a read deleting the first A and inserting
+    /// an A further along has the reference's bases, and is REF. One deleting the first A and
+    /// inserting a T is one edit from REF and from `C`, as is one with a high-quality `G` in the
+    /// tract, and both are in neither sum. A low-quality base matches any. The pileup counts all
+    /// of them as the reference.
     #[test]
     fn a_read_of_the_reference_length_is_matched_by_its_bases() {
         let record = "chr1\t80\t.\tCA\tC\t50\tPASS\t.\tGT\t0/1";
@@ -3197,10 +2541,11 @@ mod tests {
             TestRead { bases: Some(&high), ..read("high_quality", 50, "70M", 60) },
         ];
         let (sums, counts) = sums_with(&reference(), record, &reads);
-        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (5, 400 + 2500, 0));
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (5, 400 + 1600 + 2500, 0));
         assert_eq!(counts, [[0, 0, 5], [0; 3], [0; 3]]);
         // With a same-length alternate (`CA>C,GA` called `1/2`), the reference's and the
-        // alternate's reads read by their substituted base need no indel in the tract too.
+        // alternate's reads are theirs whatever their CIGAR (here, a deletion and an insertion
+        // that leave the bases as they are).
         let record = "chr1\t80\t.\tCA\tC,GA\t50\tPASS\t.\tGT\t1/2";
         let ga = edited(50, 120, &[(79, b'G')]);
         let pair = "32M1D1M1I36M";
@@ -3211,14 +2556,14 @@ mod tests {
             TestRead { bases: Some(&ga), ..read("ga_pair", 50, pair, 50) },
         ];
         let (sums, counts) = sums_with(&reference(), record, &reads);
-        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (4, 400, 1600));
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (4, 400 + 900, 1600 + 2500));
         assert_eq!(counts, [[0, 0, 2], [0, 0, 2], [0; 3]]);
     }
 
-    /// A read of a same-length alternate's substituted bases is in the ALT sum only if it has
-    /// that allele's bases across the tract too: in `CA>C,GA` called `1/2`, a read with the `G`
-    /// of `GA` and a high-quality `G` in the A10 tract is neither allele, though the pileup
-    /// counts it as `GA`. A low-quality `G` there matches any base.
+    /// A read of a same-length alternate's substituted bases is matched across the window: in
+    /// `CA>C,GA` called `1/2`, a read with the `G` of `GA` and a low-quality `G` in the A10 tract
+    /// matches `GA` (a low-quality base matches any). One with a high-quality `G` there matches no
+    /// allele, but is one edit from `GA` and two from the others, so its nearest allele is `GA`.
     #[test]
     fn a_same_length_alternate_is_matched_by_its_bases_across_the_tract() {
         let record = "chr1\t80\t.\tCA\tC,GA\t50\tPASS\t.\tGT\t1/2";
@@ -3232,7 +2577,7 @@ mod tests {
             TestRead { bases: Some(&with_g), quals: Some(&quals), ..read("low_g", 50, "70M", 40) },
         ];
         let (sums, counts) = sums_with(&reference(), record, &reads);
-        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (3, 0, 400 + 1600));
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (3, 0, 400 + 900 + 1600));
         assert_eq!(counts, [[0; 3], [0, 0, 3], [0; 3]]);
     }
 
@@ -3295,22 +2640,26 @@ mod tests {
         assert_eq!(site.row.counts, [[0, 0, 1], [0; 3], [0; 3]]);
     }
 
+    /// A read of a complex allele, or of that allele with its first base changed to `C`, has the
+    /// same sums wherever its CIGAR places the length change. The changed read is one edit from
+    /// the complex allele and from another allele (in neither sum), or one edit from the complex
+    /// allele alone (its nearest allele).
     #[rstest::rstest]
-    #[case::insertion("CA", "C,GAT", "GAT", "31M1I39M", "32M1I38M", true, ("CATTT", 5))]
-    #[case::wrong_insertion("CA", "C,GAT", "GAT", "31M1I39M", "32M1I38M", false, ("CATTT", 5))]
-    #[case::deletion("CATT", "CAT,GA", "GA", "31M2D37M", "32M2D36M", true, ("CATTT", 5))]
-    #[case::wrong_deletion("CATT", "CAT,GA", "GA", "31M2D37M", "32M2D36M", false, ("CATTT", 5))]
-    #[case::left_insertion("CA", "C,AGTGA", "AGTGA", "29M3I41M", "27M3I43M", true, ("CATTT", 5))]
-    #[case::wrong_left_insertion("CA", "C,AGTGA", "AGTGA", "29M3I41M", "27M3I43M", false, ("CATTT", 5))]
-    #[case::left_deletion("AGTCA", "AGTC,GA", "GA", "29M3D38M", "27M3D40M", true, ("AGTCA", 13))]
-    #[case::wrong_left_deletion("AGTCA", "AGTC,GA", "GA", "29M3D38M", "27M3D40M", false, ("AGTCA", 13))]
+    #[case::insertion("CA", "C,GAT", "GAT", "31M1I39M", "32M1I38M", (true, 900), ("CATTT", 5))]
+    #[case::changed_insertion("CA", "C,GAT", "GAT", "31M1I39M", "32M1I38M", (false, 0), ("CATTT", 5))]
+    #[case::deletion("CATT", "CAT,GA", "GA", "31M2D37M", "32M2D36M", (true, 900), ("CATTT", 5))]
+    #[case::changed_deletion("CATT", "CAT,GA", "GA", "31M2D37M", "32M2D36M", (false, 0), ("CATTT", 5))]
+    #[case::left_insertion("CA", "C,AGTGA", "AGTGA", "29M3I41M", "27M3I43M", (true, 900), ("CATTT", 5))]
+    #[case::changed_left_insertion("CA", "C,AGTGA", "AGTGA", "29M3I41M", "27M3I43M", (false, 900), ("CATTT", 5))]
+    #[case::left_deletion("AGTCA", "AGTC,GA", "GA", "29M3D38M", "27M3D40M", (true, 900), ("AGTCA", 13))]
+    #[case::changed_left_deletion("AGTCA", "AGTC,GA", "GA", "29M3D38M", "27M3D40M", (false, 900), ("AGTCA", 13))]
     fn complex_indel_placements_have_identical_annotation_sums(
         #[case] ref_allele: &str,
         #[case] alts: &str,
         #[case] complex: &str,
         #[case] original: &str,
         #[case] shifted: &str,
-        #[case] correct: bool,
+        #[case] (correct, alt_sum): (bool, u64),
         #[case] context: (&str, u64),
     ) {
         let mut reference = reference();
@@ -3333,7 +2682,7 @@ mod tests {
             let sums = sites[0].mapq.unwrap();
             assert_eq!(
                 (sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq),
-                (1, 0, if correct { 900 } else { 0 }),
+                (1, 0, alt_sum),
                 "{cigar}"
             );
             let rows = measure_pileup(
@@ -3347,19 +2696,22 @@ mod tests {
         }
     }
 
+    /// The sums of `CAAAAGT>CAAAGT,CAAAA` do not depend on the ALTs' order. With a flank of 13,
+    /// the read deleting an A is aligned at neither of the window's anchors, and is in neither sum.
     #[rstest::rstest]
     #[case::all(5, "1/2", "1/2", 2500)]
     #[case::only_a(5, "0/1", "0/2", 900)]
     #[case::only_gt(5, "0/2", "0/1", 1600)]
-    #[case::no_covering_window(1, "1/2", "1/2", 0)]
-    #[case::stable_shortest(13, "1/2", "1/2", 2500)]
-    fn annotation_windows_do_not_depend_on_alt_order(
+    #[case::narrow_flank(1, "1/2", "1/2", 2500)]
+    #[case::wide_flank(13, "1/2", "1/2", 1600)]
+    fn annotation_sums_do_not_depend_on_alt_order(
         #[case] flank: u64,
         #[case] gt: &str,
         #[case] swapped_gt: &str,
         #[case] alt_sum: u64,
     ) {
         let reference = two_tracts();
+        // With a flank of 13 the A deletion read spans 67..97, inside both anchors (66 and 108).
         let start = if flank == 13 { 67 } else { 50 };
         let end = if flank == 13 { 97 } else { 120 };
         let a = format!("{}{}", &reference[start..80], &reference[81..end]);
@@ -3383,7 +2735,7 @@ mod tests {
             assert_eq!(sites.len(), 1);
             let sums = sites[0].mapq.unwrap();
             assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (2, 0, alt_sum), "{alts}");
-            assert_eq!(sums.alleles_read, alt_sum > 0);
+            assert!(sums.alleles_read);
             let rows = measure_pileup(
                 &fixture.inputs(),
                 &["chr1"],
@@ -3407,31 +2759,10 @@ mod tests {
         format!("{}CGGGGGGGAAAA{}", "CGTC".repeat(20), "CTCG".repeat(20))
     }
 
-    /// The annotation window covers an uncalled GT deletion outside the pileup's A-tract
-    /// anchors, so it is no longer mistaken for REF. The original pileup still counts it by
-    /// the length between its own unchanged anchors.
+    /// Measuring the read annotations leaves the pileup row of a multi-tract record as the pileup
+    /// alone counts it (by the first ALT's tract), while the sums read both runs.
     #[test]
-    fn an_annotation_window_covers_an_uncalled_indel_outside_the_pileup_anchors() {
-        let reference = two_tracts();
-        let record = "chr1\t80\t.\tCAAAAGT\tCAAAGT,CAAAA\t50\tPASS\t.\tGT\t0/1";
-        let (same, gt) = (
-            reference[40..140].to_string(),
-            format!("{}{}", &reference[40..94], &reference[96..140]),
-        );
-        let (sums, counts) = sums_on(
-            &reference,
-            record,
-            &[("ref", 40, "100M", &same, 20), ("gt", 40, "54M2D44M", &gt, 30)],
-        );
-        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (2, 400, 0));
-        assert!(sums.alleles_read);
-        assert_eq!(counts, [[0, 0, 2], [0; 3], [0; 3]]);
-    }
-
-    /// With every alternate called, the independently selected annotation anchors cover every
-    /// change; the pileup rows still use the original first-ALT window.
-    #[test]
-    fn every_called_alternate_fits_the_selected_annotation_anchors() {
+    fn a_multi_tract_record_keeps_its_pileup_row() {
         let reference = two_tracts();
         let record = "chr1\t80\t.\tCAAAAGT\tCAAAGT,CAAAA\t50\tPASS\t.\tGT\t1/2";
         let (same, gt) = (
@@ -3457,11 +2788,11 @@ mod tests {
         assert_eq!(counts, row.counts);
     }
 
-    /// Records whose anchors take in every alternate's change are read: in `CAA>C,CA` called
-    /// `0/2`, a read deleting one A is the called allele and one deleting two is in neither sum;
-    /// in `CA>C,GTT` called `0/1`, a `GTT` read is in neither sum.
+    /// Reads of uncalled alternates are in neither sum: in `CAA>C,CA` called `0/2`, a read
+    /// deleting one A is the called allele and one deleting two (`C`) is in neither sum; in
+    /// `CA>C,GTT` called `0/1`, a `GTT` read is in neither sum.
     #[test]
-    fn alternates_within_the_anchors_are_read() {
+    fn uncalled_alternates_are_in_neither_sum() {
         let r = reference();
         let deleted = |len: usize| format!("{}{}", &r[50..80], &r[80 + len..120]);
         let (one, two) = (deleted(1), deleted(2));
@@ -3480,108 +2811,51 @@ mod tests {
         assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (2, 0, 900));
     }
 
-    /// A complex alternate whose deleted bases lie before the called allele's first anchor: in
-    /// `CGGGGGGGAAAA>CGGGGGGGAAA,TGGGGGGAAAA` called `0/1`, the `TG` replacing `CGG` is outside
-    /// the anchors of the A deletion.
+    /// A complex alternate far from the called allele is read too, as the window takes in the
+    /// whole REF: in `CGGGGGGGAAAA>CGGGGGGGAAA,TGGGGGGAAAA` called `0/1`, the `TG` replacing
+    /// `CGG` lies before the A4 run. A reference read is REF, an A deletion read the called ALT,
+    /// and a read of the uncalled complex allele is in neither sum.
     #[test]
-    fn a_complex_alternate_outside_the_anchors_has_no_allele_sums() {
+    fn a_complex_alternate_far_from_the_called_allele_is_read() {
         let reference = g7_a4();
         let record = "chr1\t81\t.\tCGGGGGGGAAAA\tCGGGGGGGAAA,TGGGGGGAAAA\t50\tPASS\t.\tGT\t0/1";
         let same = reference[50..120].to_string();
-        let (sums, _) = sums_on(&reference, record, &[("ref", 50, "70M", &same, 20)]);
-        assert!(!sums.alleles_read);
-    }
-
-    /// Only the site the annotations' sums read holds the alleles' bases: the pileup site when
-    /// all ALTs are called and its window is selected, else the annotation site; neither when the sums are
-    /// not read, and none without annotations.
-    #[test]
-    fn only_the_site_the_sums_read_holds_the_alleles_bases() {
-        let options = PileupOptions::default();
-        let has_bases = |site: &Site| match &site.kind {
-            SiteKind::Indel { alts, .. } => alts.bases.is_some(),
-            SiteKind::Snp(_) => panic!("not an indel"),
-        };
-        // What holds bases: the pileup site, and the annotations' own site if any.
-        let target = |reference: &str, pos: u64, alleles: &str, genotype: Option<&str>| {
-            let (ref_allele, alts) = alleles.split_once('>').unwrap();
-            let alts: Vec<&str> = alts.split(',').collect();
-            let called = genotype.map(|gt| called_alts(gt.parse().unwrap()));
-            let target = Target::of_record(
-                reference.as_bytes(),
-                pos,
-                ref_allele.as_bytes(),
-                &alts,
-                called,
-                &options,
-            )
-            .unwrap();
-            let own = target.annotated.as_ref().map(|annotated| match &annotated.alleles {
-                AnnotatedAlleles::AsCounted => "as counted",
-                AnnotatedAlleles::Called(site) if has_bases(site) => "called with bases",
-                AnnotatedAlleles::Called(_) => "called without bases",
-                AnnotatedAlleles::Unread => "unread",
-            });
-            (has_bases(target.site.as_ref().unwrap()), own)
-        };
-        let (a10, two) = (reference(), two_tracts());
-        assert_eq!(target(&a10, 80, "CA>C", None), (false, None));
-        assert_eq!(target(&a10, 80, "CA>C", Some("0/1")), (true, Some("as counted")));
-        assert_eq!(target(&a10, 80, "CAA>C,CA", Some("0/2")), (false, Some("called with bases")));
-        assert_eq!(
-            target(&two, 80, "CAAAAGT>CAAAGT,CAAAA", Some("1/2")),
-            (false, Some("called with bases"))
+        let deletion = format!("{}{}", &reference[50..88], &reference[89..120]);
+        let complex = format!("{}TG{}", &reference[50..80], &reference[83..120]);
+        let (sums, _) = sums_on(
+            &reference,
+            record,
+            &[
+                ("ref", 50, "70M", &same, 20),
+                ("a", 50, "38M1D31M", &deletion, 30),
+                ("tg", 50, "30M1D39M", &complex, 40),
+            ],
         );
+        assert!(sums.alleles_read);
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (3, 400, 900));
     }
 
-    /// Which sites' anchors take in every alternate's change.
+    /// A called complex allele is read, while the record's pure deletion gives it a pileup row:
+    /// in `CA>C,GTT` called `0/2`, a `GTT` read is in the ALT sum, a read deleting an A (the
+    /// uncalled `C`) is in neither, and a read whose bases are all `A` (matching no allele, and
+    /// far from all) is in neither.
     #[test]
-    fn reads_every_alt_checks_each_alternates_change() {
-        let options = PileupOptions::default();
-        let reads_every_alt = |reference: &str, pos: u64, alleles: &str, called: &[u32]| {
-            let (ref_allele, alts) = alleles.split_once('>').unwrap();
-            let alts: Vec<&str> = alts.split(',').collect();
-            let site = Site::of_called(
-                reference.as_bytes(),
-                pos,
-                ref_allele.as_bytes(),
-                &alts,
-                |index| called.contains(&index),
-                &options,
-                None,
-            )
-            .unwrap();
-            site.reads_every_alt(reference.as_bytes(), pos, ref_allele.as_bytes(), &alts)
-        };
-        let (two, a10, g7) = (two_tracts(), reference(), g7_a4());
-        assert!(!reads_every_alt(&two, 80, "CAAAAGT>CAAAGT,CAAAA", &[1]));
-        assert!(reads_every_alt(&two, 80, "CAAAAGT>CAAAGT,CAAAA", &[2]));
-        assert!(!reads_every_alt(&two, 80, "CAAAAGT>CAAAGT,CAAAA", &[1, 2]));
-        assert!(reads_every_alt(&a10, 80, "CAA>C,CA", &[2]));
-        assert!(reads_every_alt(&a10, 80, "CA>C,GTT", &[1]));
-        assert!(!reads_every_alt(&g7, 81, "CGGGGGGGAAAA>CGGGGGGGAAA,TGGGGGGAAAA", &[1]));
-        assert!(reads_every_alt(&a10, 80, "CA>C", &[1]));
-        // An insertion of T into the A10 tract: an empty tract.
-        assert!(reads_every_alt(&a10, 81, "A>AT", &[1]));
-        // A SNP site.
-        assert!(reads_every_alt(&a10, 123, "G>T", &[1]));
-    }
-
-    /// A record whose called alternate allele cannot be read from a read has no allele sums,
-    /// though its other allele gives it a pileup row.
-    #[test]
-    fn allele_sums_need_a_called_allele_that_can_be_read() {
-        let dir = TempDir::new().unwrap();
-        // The deletion of an A of the tract, and a complex allele, which is the one called.
+    fn a_called_complex_allele_is_read() {
         let record = "chr1\t80\t.\tCA\tC,GTT\t50\tPASS\t.\tGT\t0/2";
-        let reads = [read("ref", 50, "70M", 60), read("del", 50, "35M1D34M", 60)];
-        let fixture = fixture(dir.path(), &[record], &reads);
-        let annotations = ReadAnnotationOptions::default();
-        let sites = measure_annotations(&fixture.inputs(), &["chr1"], &annotations).unwrap();
-        let [site] = sites.as_slice() else { panic!("{sites:?}") };
-        assert!(site.counted);
-        assert_eq!(site.row.counts, [[0, 0, 1], [0, 0, 1], [0; 3]]);
-        assert_eq!(site.mapq, Some(MapqSums { n_reads: 2, sum_sq: 7200, ..MapqSums::default() }));
+        let r = reference();
+        let (same, deleted) = (edited(50, 120, &[]), format!("{}{}", &r[50..85], &r[86..120]));
+        let gtt = format!("{}GTT{}", &r[50..79], &r[81..120]);
+        let reads = [
+            TestRead { bases: Some(&same), ..read("ref", 50, "70M", 20) },
+            TestRead { bases: Some(&deleted), ..read("del", 50, "35M1D34M", 30) },
+            TestRead { bases: Some(&gtt), ..read("gtt", 50, "31M1I39M", 40) },
+            read("all_a", 50, "70M", 50),
+        ];
+        let (sums, counts) = sums_with(&r, record, &reads);
+        assert!(sums.alleles_read);
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (4, 400, 1600));
+        // The pileup counts reads by their length.
+        assert_eq!(counts, [[0, 0, 2], [0, 0, 2], [0; 3]]);
     }
 
     /// One pass measures both when the pileup reads alleles as the annotations do; otherwise the
@@ -3733,8 +3007,8 @@ mod tests {
         let complex = sites[0].mapq.unwrap();
         assert_eq!(complex.n_reads, counted);
         assert_eq!(complex.sum_sq, counted * 3600);
-        assert!(!complex.alleles_read);
-        assert_eq!((complex.ref_sum_sq, complex.alt_sum_sq), (0, 0));
+        assert!(complex.alleles_read);
+        assert_eq!((complex.ref_sum_sq, complex.alt_sum_sq), (counted * 3600, 0));
         let snp = sites[1].mapq.unwrap();
         assert_eq!(snp.n_reads, counted);
         assert_eq!(snp.ref_sum_sq, counted * 3600);
@@ -3806,5 +3080,395 @@ mod tests {
             }
         );
         assert!(!sums.is_full(LEGACY_MAX_READS));
+    }
+
+    /// One read sequence of `CAAAAGT>CAAAGT,CAAAA` called `1/2` (a GT deleted from the GT6 run
+    /// after the A4 run), written three ways: deleting the first GT (`44M2D54M`), a TG inside the
+    /// run (`45M2D53M`), and the last GT (`54M2D44M`). The window takes in both runs, so each is
+    /// the called `CAAAA`.
+    #[test]
+    fn one_read_of_a_multi_tract_record_is_one_allele_however_written() {
+        let reference = two_tracts();
+        let record = "chr1\t80\t.\tCAAAAGT\tCAAAGT,CAAAA\t50\tPASS\t.\tGT\t1/2";
+        let deleted = format!("{}{}", &reference[40..84], &reference[86..140]);
+        for cigar in ["44M2D54M", "45M2D53M", "54M2D44M"] {
+            let (sums, _) = sums_on(&reference, record, &[("gt", 40, cigar, &deleted, 30)]);
+            assert!(sums.alleles_read, "{cigar}");
+            assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (1, 0, 900), "{cigar}");
+        }
+        // Called `0/1`, the GT deletion is uncalled: in neither sum, however it is written.
+        let record = "chr1\t80\t.\tCAAAAGT\tCAAAGT,CAAAA\t50\tPASS\t.\tGT\t0/1";
+        for cigar in ["44M2D54M", "45M2D53M", "54M2D44M"] {
+            let (sums, _) = sums_on(&reference, record, &[("gt", 40, cigar, &deleted, 30)]);
+            assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (1, 0, 0), "{cigar}");
+        }
+    }
+
+    /// An insertion of `CA` before a `C`, with no repeat tract: `T>TCA` at 0-based 62 of
+    /// `...CGTC|CGTC...` can also be written as `AC` inserted after the `C`, just past the REF.
+    /// Its roll interval takes in that placement, so both are the called allele, with any flank.
+    #[rstest::rstest]
+    #[case::flank1(1)]
+    #[case::flank5(5)]
+    fn an_insertion_rolled_past_the_ref_is_read(#[case] flank: u64) {
+        let r = reference();
+        assert_eq!(&r[62..65], "TCC");
+        let bases = format!("{}CA{}", &r[50..63], &r[63..120]);
+        let reads = [
+            TestRead { bases: Some(&bases), ..read("before", 50, "13M2I57M", 30) },
+            TestRead { bases: Some(&bases), ..read("after", 50, "14M2I56M", 40) },
+        ];
+        let dir = TempDir::new().unwrap();
+        let record = "chr1\t63\t.\tT\tTCA\t50\tPASS\t.\tGT\t0/1";
+        let fixture = fixture_on(dir.path(), &r, &[record], &reads);
+        let options: ReadAnnotationOptions = format!("flank{flank}").parse().unwrap();
+        let sites = measure_annotations(&fixture.inputs(), &["chr1"], &options).unwrap();
+        let sums = sites[0].mapq.unwrap();
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (2, 0, 900 + 1600));
+    }
+
+    /// An MNP allele is read by its bases: in `CA>C,GT` called `1/2` at the A10 tract, a `GT`
+    /// read and a deletion read are in the ALT sum, and a reference read in the REF sum. A read
+    /// with only the `G` is one edit from REF and from `GT`, and in neither.
+    #[test]
+    fn an_mnp_allele_is_read() {
+        let record = "chr1\t80\t.\tCA\tC,GT\t50\tPASS\t.\tGT\t1/2";
+        let r = reference();
+        let same = edited(50, 120, &[]);
+        let gt = edited(50, 120, &[(79, b'G'), (80, b'T')]);
+        let g = edited(50, 120, &[(79, b'G')]);
+        let deleted = format!("{}{}", &r[50..85], &r[86..120]);
+        let (sums, _) = sums_at(
+            record,
+            &[
+                ("ref", 50, "70M", &same, 20),
+                ("gt", 50, "70M", &gt, 30),
+                ("del", 50, "35M1D34M", &deleted, 40),
+                ("g", 50, "70M", &g, 50),
+            ],
+        );
+        assert!(sums.alleles_read);
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (4, 400, 900 + 1600));
+    }
+
+    /// Stutter reads are their nearest allele: in `CA>C` called `0/1` at the A10 tract, a read
+    /// deleting two As is one edit from the deletion and two from REF, and a read inserting an A
+    /// one edit from REF and two from the deletion. A read deleting three As is two edits from
+    /// the deletion and three from REF, and is the deletion too; one deleting five is in neither.
+    #[test]
+    fn stutter_reads_are_their_nearest_allele() {
+        let record = "chr1\t80\t.\tCA\tC\t50\tPASS\t.\tGT\t0/1";
+        let r = reference();
+        let deleted = |n: usize| format!("{}{}", &r[50..80], &r[80 + n..120]);
+        let (two, three, five) = (deleted(2), deleted(3), deleted(5));
+        let inserted_a = inserted(80, "A");
+        let (sums, counts) = sums_at(
+            record,
+            &[
+                ("two", 50, "30M2D38M", &two, 20),
+                ("plus_one", 50, "30M1I40M", &inserted_a, 30),
+                ("three", 50, "30M3D37M", &three, 40),
+                ("five", 50, "30M5D35M", &five, 50),
+            ],
+        );
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (4, 900, 400 + 1600));
+        // The pileup counts only the called length change as ALT.
+        assert_eq!(counts, [[0; 3], [0; 3], [0, 0, 4]]);
+    }
+
+    /// A read that ends between the anchors is read over the bases it has: in `CA>C` called `0/1`
+    /// at the A10 tract (anchors 74 and 94), deletion reads starting at 75, or ending at 93, are
+    /// in the ALT sum as the read aligned at both anchors is, and a reference read starting at 76
+    /// is in the REF sum.
+    #[test]
+    fn reads_ending_in_a_flank_are_read() {
+        let record = "chr1\t80\t.\tCA\tC\t50\tPASS\t.\tGT\t0/1";
+        let r = reference();
+        let (late, early) =
+            (format!("{}{}", &r[75..80], &r[81..140]), format!("{}{}", &r[30..80], &r[81..94]));
+        let anchored = format!("{}{}", &r[74..80], &r[81..95]);
+        let (sums, _) = sums_at(
+            record,
+            &[
+                ("late", 75, "5M1D59M", &late, 20),
+                ("early", 30, "50M1D13M", &early, 30),
+                ("anchored", 74, "6M1D14M", &anchored, 40),
+                ("reference", 76, "64M", &r[76..140], 50),
+            ],
+        );
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (4, 2500, 400 + 900 + 1600));
+    }
+
+    /// A read ending inside a repeat cannot tell its lengths apart, and is in neither sum: in
+    /// `CA>C` called `0/1` at the A10 tract (0-based 80 to 89), a read ending after six of the As,
+    /// a read starting with the last five, and a read starting with nine As (the deletion's
+    /// number, but the reference has as many after its first). A read starting with all ten As
+    /// is the reference: the deletion has a `C` before its ninth A from the end.
+    #[test]
+    fn a_read_ending_inside_a_repeat_is_uninformative() {
+        let record = "chr1\t80\t.\tCA\tC\t50\tPASS\t.\tGT\t0/1";
+        let r = reference();
+        // A deletion read from inside the run is aligned without a gap, four As in.
+        let deletion_from_inside = format!("{}{}", "A".repeat(5), &r[90..140]);
+        let (sums, _) = sums_at(
+            record,
+            &[
+                ("ends_inside", 30, "56M", &r[30..86], 20),
+                ("starts_inside", 85, "55M", &deletion_from_inside, 30),
+                ("nine", 81, "59M", &r[81..140], 40),
+                ("ten", 80, "60M", &r[80..140], 50),
+            ],
+        );
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (4, 2500, 0));
+    }
+
+    /// A read ending beside a SNP is read, as HaplotypeCaller reads it: in `G>T` at 0-based 122
+    /// (anchors 117 and 127), a `T` read starting at the SNP or two bases before it, and a
+    /// reference read ending at the SNP. A read starting after the SNP, or lying between the
+    /// anchors, counts towards the depth only.
+    #[test]
+    fn a_read_ending_beside_a_snp_is_read() {
+        let record = "chr1\t123\t.\tG\tT\t50\tPASS\t.\tGT\t0/1";
+        let r = reference();
+        let (from_snp, before_snp) =
+            (edited(122, 160, &[(122, b'T')]), edited(120, 160, &[(122, b'T')]));
+        let between = edited(119, 126, &[(122, b'T')]);
+        let (sums, counts) = sums_at(
+            record,
+            &[
+                ("from_snp", 122, "38M", &from_snp, 20),
+                ("before_snp", 120, "40M", &before_snp, 30),
+                ("to_snp", 90, "33M", &r[90..123], 40),
+                ("after_snp", 123, "37M", &r[123..160], 50),
+                ("between", 119, "7M", &between, 60),
+            ],
+        );
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (5, 1600, 400 + 900));
+        // The pileup reads the base at the SNP.
+        assert_eq!(counts, [[0, 0, 1], [0, 0, 3], [0; 3]]);
+    }
+
+    /// The soft-clipped bases of a read whose alignment ends between the anchors are compared: in
+    /// `CA>C` called `0/1` at the A10 tract, a deletion read ending four bases past the tract is
+    /// aligned without a gap, and clipped where it differs from the tenth A. With `GCTG` clipped
+    /// (the bases after the tract) it is the deletion; with `TTTT` it is more than two edits from
+    /// both alleles. The same holds for a read clipped before the tract: with the bases before
+    /// the tract clipped it is the deletion, and with `GGGG` it has no allele.
+    #[test]
+    fn soft_clipped_bases_are_compared() {
+        let record = "chr1\t80\t.\tCA\tC\t50\tPASS\t.\tGT\t0/1";
+        let r = reference();
+        let clipped_after = |clip: &str| format!("{}{}{clip}", &r[60..80], "A".repeat(9));
+        let (deletion, other) = (clipped_after(&r[90..94]), clipped_after("TTTT"));
+        // Clipped before: the bases before the tract, then nine As aligned to its last nine.
+        let clipped_before = format!("{}{}", &r[77..80], &r[81..140]);
+        let other_before = format!("GGGG{}", &r[81..140]);
+        let (sums, _) = sums_at(
+            record,
+            &[
+                ("deletion", 60, "29M4S", &deletion, 20),
+                ("other", 60, "29M4S", &other, 30),
+                ("before", 81, "3S59M", &clipped_before, 40),
+                ("other_before", 81, "4S59M", &other_before, 50),
+            ],
+        );
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (4, 0, 400 + 1600));
+    }
+
+    /// A deletion over an anchor leaves the read free at that end: in `G>T` at 0-based 122
+    /// (anchors 117 and 127), a `T` read deleting 125 to 129 is in the ALT sum.
+    #[test]
+    fn a_deletion_over_an_anchor_ends_the_read_there() {
+        let record = "chr1\t123\t.\tG\tT\t50\tPASS\t.\tGT\t0/1";
+        let r = reference();
+        let deleting = format!("{}{}", edited(90, 125, &[(122, b'T')]), &r[130..165]);
+        let (sums, _) = sums_at(record, &[("deleting", 90, "35M5D35M", &deleting, 30)]);
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (1, 0, 900));
+    }
+
+    /// A record whose anchor lies past an end of the contig is read from its other anchor: a SNP
+    /// at the contig's third base (the first anchor would be before its start) by a read from
+    /// the contig's first base, and a SNP at its third base from the end by a read to its last.
+    #[rstest::rstest]
+    #[case::contig_start(3, 0, 40)]
+    #[case::contig_end(168, 130, 40)]
+    fn a_record_beside_a_contig_end_is_read(
+        #[case] pos: usize,
+        #[case] start: usize,
+        #[case] length: usize,
+    ) {
+        let r = reference();
+        assert_eq!(r.len(), 170);
+        let base = r.as_bytes()[pos - 1];
+        let alt = if base == b'T' { b'A' } else { b'T' };
+        let record =
+            format!("chr1\t{pos}\t.\t{}\t{}\t50\tPASS\t.\tGT\t0/1", base as char, alt as char);
+        let alternate = edited(start, start + length, &[(pos - 1, alt)]);
+        let cigar = format!("{length}M");
+        let (sums, _) = sums_at(
+            &record,
+            &[
+                ("reference", start as i64, &cigar, &r[start..start + length], 30),
+                ("alternate", start as i64, &cigar, &alternate, 40),
+            ],
+        );
+        assert!(sums.alleles_read);
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (2, 900, 1600));
+    }
+
+    /// A spanning deletion (`*`) is not a candidate: in `G>T,*` called `1/2`, a `T` read is in
+    /// the ALT sum, and a read deleting the SNP base (the upstream deletion `*` stands for)
+    /// matches no candidate, and is one edit from both, so in neither sum.
+    #[test]
+    fn a_spanning_deletion_is_not_a_candidate() {
+        let record = "chr1\t123\t.\tG\tT,*\t50\tPASS\t.\tGT\t1/2";
+        let r = reference();
+        let t = snp_bases('T');
+        let deleted = format!("{}{}", &r[90..122], &r[123..160]);
+        let (sums, counts) =
+            sums_at(record, &[("t", 90, "70M", &t, 30), ("star", 90, "32M1D37M", &deleted, 40)]);
+        assert!(sums.alleles_read);
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (2, 0, 900));
+        // The pileup does not read the deleted base.
+        assert_eq!(counts, [[0; 3], [0, 0, 1], [0; 3]]);
+    }
+
+    /// The sums do not depend on where in its repeat an aligner placed an indel: every placement
+    /// of one read sequence (a unit deleted from, or inserted into, a homopolymer, dinucleotide or
+    /// trinucleotide run) is the called allele.
+    #[rstest::rstest]
+    #[case::homopolymer_deletion("A", 10, true)]
+    #[case::homopolymer_insertion("A", 10, false)]
+    #[case::dinucleotide_deletion("GT", 6, true)]
+    #[case::dinucleotide_insertion("GT", 6, false)]
+    #[case::trinucleotide_deletion("CAG", 5, true)]
+    #[case::trinucleotide_insertion("CAG", 5, false)]
+    fn every_placement_of_an_indel_in_its_repeat_is_the_same_allele(
+        #[case] unit: &str,
+        #[case] copies: usize,
+        #[case] deletion: bool,
+    ) {
+        // A flank that is no rotation of the unit on either side, then the run from 0-based 80.
+        let reference =
+            format!("{}{}{}", "CGTC".repeat(20), unit.repeat(copies), "TTCG".repeat(20));
+        let (start, end, period) = (80, 80 + unit.len() * copies, unit.len());
+        let padding = &reference[79..80];
+        let record = if deletion {
+            format!("chr1\t80\t.\t{padding}{unit}\t{padding}\t50\tPASS\t.\tGT\t0/1")
+        } else {
+            format!("chr1\t80\t.\t{padding}\t{padding}{unit}\t50\tPASS\t.\tGT\t0/1")
+        };
+        let read_end = end + 40;
+        let bases = if deletion {
+            format!("{}{}", &reference[40..start], &reference[start + period..read_end])
+        } else {
+            format!("{}{unit}{}", &reference[40..start], &reference[start..read_end])
+        };
+        // Every placement: deleting the bases at, or inserting before, each position of the run.
+        let placements: Vec<usize> =
+            if deletion { (start..=end - period).collect() } else { (start..=end).collect() };
+        let cigars: Vec<String> = placements
+            .iter()
+            .map(|&at| {
+                let (before, op) = (at - 40, if deletion { 'D' } else { 'I' });
+                let after = if deletion { read_end - at - period } else { read_end - at };
+                format!("{before}M{period}{op}{after}M")
+            })
+            .collect();
+        let names: Vec<String> = (0..cigars.len()).map(|i| format!("read{i}")).collect();
+        let reads: Vec<TestRead<'_>> = names
+            .iter()
+            .zip(&cigars)
+            .map(|(name, cigar)| TestRead { bases: Some(&bases), ..read(name, 40, cigar, 60) })
+            .collect();
+        let (sums, counts) = sums_with(&reference, &record, &reads);
+        let n = reads.len() as u64;
+        assert!(sums.alleles_read);
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (n, 0, n * 3600));
+        // The pileup counts every placement as the allele too.
+        assert_eq!(counts, [[0; 3], [0, 0, n], [0; 3]]);
+    }
+
+    /// A record whose window is longer than the cap has no allele sums, but its reads count
+    /// towards its depth: `CA>C` at a run of 300 As (a window of the padding C and the run).
+    #[test]
+    fn a_record_with_a_window_past_the_cap_has_no_allele_sums() {
+        let length = crate::haplotype_alleles::MAX_WINDOW as usize;
+        let reference = format!("{}{}{}", "CGTC".repeat(20), "A".repeat(length), "GCTG".repeat(20));
+        let bases = &reference[50..120];
+        let record = "chr1\t80\t.\tCA\tC\t50\tPASS\t.\tGT\t0/1";
+        let (sums, _) = sums_on(&reference, record, &[("ref", 50, "70M", bases, 30)]);
+        assert!(!sums.alleles_read);
+        assert_eq!((sums.n_reads, sums.sum_sq, sums.ref_sum_sq, sums.alt_sum_sq), (1, 900, 0, 0));
+        // One A fewer, and the window fits.
+        let reference =
+            format!("{}{}{}", "CGTC".repeat(20), "A".repeat(length - 1), "GCTG".repeat(20));
+        let (sums, _) = sums_on(&reference, record, &[("ref", 50, "70M", &reference[50..120], 30)]);
+        assert!(sums.alleles_read);
+    }
+
+    /// Some of a complex allele's inserted bases can be written as their own gap: in
+    /// `CTTTT>AAAG` after an A10 run, one read sequence written with the three As inserted
+    /// beside the `C>G` (`40M3I1M4D30M`), or nine bases before it in the run, outside the anchor
+    /// a flank of 5 would put beside the REF (`31M3I10M4D30M`). Both are the ALT.
+    #[test]
+    fn a_complex_allele_with_some_bases_in_another_gap_is_read() {
+        let reference =
+            format!("{}{}CTTTTGGG{}", "CGTC".repeat(20), "A".repeat(10), "TCGA".repeat(20));
+        let bases = format!("{}AAAG{}", &reference[50..90], &reference[95..125]);
+        let record = "chr1\t91\t.\tCTTTT\tAAAG\t50\tPASS\t.\tGT\t0/1";
+        let (sums, _) = sums_on(
+            &reference,
+            record,
+            &[
+                ("beside", 50, "40M3I1M4D30M", &bases, 30),
+                ("in_the_run", 50, "31M3I10M4D30M", &bases, 40),
+                ("reference", 50, "75M", &reference[50..125], 50),
+            ],
+        );
+        assert!(sums.alleles_read);
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (3, 2500, 900 + 1600));
+    }
+
+    /// A complex allele as long as the reference can be written with gaps too: in
+    /// `CTTT>AAAG,CTT` called `0/1` after an A4 run, one read sequence written with three As
+    /// inserted beside the `C>G` and the Ts deleted (`35M3I1M3D31M`), or with the As inserted at
+    /// the start of the run (`31M3I5M3D31M`). Both are the ALT, even with a flank of 1.
+    #[test]
+    fn a_complex_allele_as_long_as_the_reference_is_read_with_its_gaps_moved() {
+        let reference = format!("{}GAAAACTTTGGG{}", "CGTC".repeat(20), "TCGA".repeat(20));
+        let bases = format!("{}AAAG{}", &reference[50..85], &reference[89..120]);
+        let reads = [
+            TestRead { bases: Some(&bases), ..read("beside", 50, "35M3I1M3D31M", 30) },
+            TestRead { bases: Some(&bases), ..read("in_the_run", 50, "31M3I5M3D31M", 40) },
+        ];
+        let dir = TempDir::new().unwrap();
+        let record = "chr1\t86\t.\tCTTT\tAAAG,CTT\t50\tPASS\t.\tGT\t0/1";
+        let fixture = fixture_on(dir.path(), &reference, &[record], &reads);
+        let options: ReadAnnotationOptions = "flank1".parse().unwrap();
+        let sites = measure_annotations(&fixture.inputs(), &["chr1"], &options).unwrap();
+        let sums = sites[0].mapq.unwrap();
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (2, 0, 900 + 1600));
+    }
+
+    /// A complex allele's inserted bases can be written as their own gap, rolled into a run
+    /// before it: `CTTTT>AAAA` after an A4 run, one read sequence written as `C>A`, three As
+    /// inserted and the Ts deleted (`36M3I4D30M`), or with the three As inserted inside the run
+    /// (`32M3I4M4D30M`). Both are the ALT, even with a flank of 1.
+    #[test]
+    fn a_complex_allele_written_as_separate_gaps_is_read() {
+        let reference = format!("{}GAAAACTTTTGGG{}", "CGTC".repeat(20), "TCGA".repeat(20));
+        let bases = format!("{}AAAA{}", &reference[50..85], &reference[90..120]);
+        let reads = [
+            TestRead { bases: Some(&bases), ..read("after", 50, "36M3I4D30M", 30) },
+            TestRead { bases: Some(&bases), ..read("inside", 50, "32M3I4M4D30M", 40) },
+        ];
+        let dir = TempDir::new().unwrap();
+        let record = "chr1\t86\t.\tCTTTT\tAAAA\t50\tPASS\t.\tGT\t0/1";
+        let fixture = fixture_on(dir.path(), &reference, &[record], &reads);
+        let options: ReadAnnotationOptions = "flank1".parse().unwrap();
+        let sites = measure_annotations(&fixture.inputs(), &["chr1"], &options).unwrap();
+        let sums = sites[0].mapq.unwrap();
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (2, 0, 900 + 1600));
     }
 }
