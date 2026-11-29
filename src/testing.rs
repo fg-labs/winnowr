@@ -38,12 +38,28 @@ impl TestProcesses {
         V: AsRef<std::ffi::OsStr>,
         I: IntoIterator<Item = (K, V)>,
     {
+        self.spawn_test_with_stdin(name, envs, log, std::process::Stdio::null());
+    }
+
+    /// [`TestProcesses::spawn_test`], with `stdin` as the child's standard input.
+    pub fn spawn_test_with_stdin<K, V, I>(
+        &mut self,
+        name: &str,
+        envs: I,
+        log: &Path,
+        stdin: std::process::Stdio,
+    ) where
+        K: AsRef<std::ffi::OsStr>,
+        V: AsRef<std::ffi::OsStr>,
+        I: IntoIterator<Item = (K, V)>,
+    {
         *self.tests.entry(log.to_path_buf()).or_default() += 1;
         let log = std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
         self.spawn(
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", name, "--nocapture", "--test-threads=1"])
                 .envs(envs)
+                .stdin(stdin)
                 .stdout(log.try_clone().unwrap())
                 .stderr(log),
         );
@@ -229,6 +245,31 @@ pub fn write_gzip(path: &Path, text: &[u8]) {
 pub fn write_bgzf(path: &Path, text: &[u8]) {
     let mut writer = bgzf::Writer::from_path(path).unwrap();
     writer.write_all(text).unwrap();
+}
+
+/// `text` as a table file in `format`: `plain`, `gzip` (one gzip member), `concatenated` gzip
+/// (two members) or `bgzf` (two BGZF blocks and the end-of-file block).
+pub fn encoded_table(format: &str, text: &[u8]) -> Vec<u8> {
+    let gzip = |text: &[u8]| {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(text).unwrap();
+        encoder.finish().unwrap()
+    };
+    let bgzf_blocks = |text: &[u8]| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blocks.gz");
+        write_bgzf(&path, text);
+        let bytes = std::fs::read(&path).unwrap();
+        bytes.strip_suffix(&crate::io::BGZF_EOF).unwrap().to_vec()
+    };
+    let (first, second) = text.split_at(text.len() / 2);
+    match format {
+        "plain" => text.to_vec(),
+        "gzip" => gzip(text),
+        "concatenated" => [gzip(first), gzip(second)].concat(),
+        "bgzf" => [bgzf_blocks(first), bgzf_blocks(second), crate::io::BGZF_EOF.to_vec()].concat(),
+        _ => panic!("unknown table format {format}"),
+    }
 }
 
 /// True if the file at `path` starts with a BGZF block: a gzip member whose complete extra field

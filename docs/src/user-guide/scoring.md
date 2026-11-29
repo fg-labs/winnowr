@@ -145,6 +145,16 @@ table), and warn that other names are ignored.
 `.vcf.gz` (or `.vcf.bgz`) is bgzipped and tabix-indexed, `.bcf` is CSI-indexed BCF, and anything
 else is plain-text VCF.
 
+The index is built beside the output and renamed into place, replacing any index already there
+and keeping its group and mode. `score` checks first, as far as it can, that it can do so: if the
+index path is a directory or a mount point, the output's directory is not writable, or is sticky
+(e.g. `/tmp`) and neither the existing index nor the directory is yours, or the existing index
+belongs to a group you are not in, it fails before writing anything, leaving an existing output and
+its index as they were. If the index still cannot be replaced once the output is written (e.g. its
+permissions changed in between), `score` fails naming the index, which is then stale: do not use
+it, and remove it before indexing the output again or rerunning to a destination that can be
+replaced.
+
 Genotype models score PASS calls of their variant type; promote models score the non-PASS calls of
 their variant type that do not overlap a PASS call. Other records are written unchanged. A scored
 record gets:

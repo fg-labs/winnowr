@@ -176,9 +176,10 @@ pub struct ScoredCalls<'a> {
 /// * `threads` - the threads in all, the calling thread's included: the parallel write's rayon
 ///   pool (see [`write_sharded`]), or the calling thread and htslib's workers for reading and
 ///   writing (see [`htslib_workers`]) and indexing.
-/// * `protected_beds` - the identities of the regular region BEDs consumed: the output, and its
-///   index, are checked not to be one of them on the handle opened, before it is truncated (see
-///   [`crate::io::create_output`]).
+/// * `protected_beds` - the identities of the regular inputs consumed (region BEDs and evidence
+///   tables): a named output is checked not to be one of them on the handle opened, before it is
+///   truncated (see [`crate::io::create_output`]). The index is built at a private path and
+///   renamed into place (see [`build_index`]), so its destination is never opened.
 ///
 /// # Errors
 ///
@@ -208,6 +209,18 @@ pub fn write_scored_vcf(
             output.display()
         );
     }
+    // The index is staged beside its destination (see `build_index`): reserve that before the
+    // output is written, so a run that cannot stage it fails while an existing output and its
+    // index still match.
+    // The index is replaced by rename: a destination that cannot be replaced also fails here,
+    // before the output is written, leaving an existing output and its index as they were.
+    let indexing = match (index_type, scored_vcf_index(output)) {
+        (Some(index_type), Some(output_index)) => {
+            check_index_replaceable(&output_index)?;
+            Some((index_type, index_staging(&output_index)?, output_index))
+        }
+        _ => None,
+    };
     // Shards are read by region, which skips records at POS 0: inputs that have them, or may
     // have them, are written in one pass.
     let scan = if format == Format::Vcf && !uncompressed {
@@ -255,20 +268,22 @@ pub fn write_scored_vcf(
             vcf.display()
         );
     }
-    if let Some(index_type) = index_type {
+    if let Some((index_type, staging, output_index)) = indexing {
         // A dangling sidecar symlink may resolve only after the output has been written.
-        if let Some(output_index) = scored_vcf_index(output) {
-            check_output_not_input(&output_index, [("scored VCF", output)])?;
-            // htslib creates the index by its path: check the handle of the file it will
-            // truncate first.
-            if !protected_beds.is_empty() {
-                drop(crate::io::create_output(&output_index, protected_beds)?);
-            }
+        check_output_not_input(&output_index, [("scored VCF", output)])?;
+        // The index is renamed into place, so its destination is never opened: this only names
+        // the input it currently is, without truncating it.
+        if crate::io::FileIdentity::of_path(&output_index)
+            .is_some_and(|identity| protected_beds.contains(&identity))
+        {
+            bail!(
+                "the output {} is the input region BED or evidence table; write to another path",
+                output_index.display()
+            );
         }
         // htslib's workers are in addition to the calling thread.
         let workers = u32::try_from(threads.get() - 1).unwrap_or(u32::MAX);
-        index::build(output, None, workers, index_type)
-            .map_err(|e| anyhow::anyhow!("failed to index {}: {e}", output.display()))?;
+        build_index(output, &output_index, &staging, workers, index_type)?;
         timer.lap_in("writing the VCF", "indexing the VCF");
     }
     if applied.duplicates > 0 {
@@ -444,14 +459,8 @@ fn write_serial(
         reader.set_threads(reading).context("failed to set the htslib threads")?;
     }
     let header = scored_header(reader.header());
-    // htslib opens what it writes by path: give it the checked handle's descriptor, so a path
-    // redirected after the check cannot point it at a consumed BED.
-    let checked = if protected_beds.is_empty() {
-        None
-    } else {
-        Some(crate::io::create_output(output, protected_beds)?)
-    };
-    let target = checked.as_ref().map_or_else(|| output.to_path_buf(), checked_handle_path);
+    // The checked handle (if any) stays open while htslib writes through its descriptor.
+    let (target, _checked) = serial_target(output, protected_beds)?;
     let mut writer = Writer::from_path(&target, &header, uncompressed, format)
         .with_context(|| format!("failed to create {}", output.display()))?;
     if writing > 0 {
@@ -478,6 +487,56 @@ fn write_serial(
         writer.write(&record).with_context(|| format!("failed to write {}", output.display()))?;
     }
     Ok((applied, applied_keys.len()))
+}
+
+/// The path [`write_serial`] gives htslib to write `output`, with the handle it names, if any,
+/// which must stay open while htslib writes. htslib opens what it writes by path, so an output
+/// is opened and checked against the consumed inputs' identities (`protected`, see
+/// [`crate::io::create_output`]) first, and htslib is given that handle's descriptor: a path
+/// redirected after the check cannot point it at a consumed input. Without protected inputs the
+/// output is given by path, as is `-`, which htslib writes to standard output, and which is no
+/// file to check.
+///
+/// # Errors
+///
+/// Returns the errors of [`crate::io::create_output`].
+fn serial_target(
+    output: &Path,
+    protected: &[crate::io::FileIdentity],
+) -> Result<(PathBuf, Option<std::fs::File>)> {
+    if output.as_os_str() == STDOUT {
+        check_stdout_not_protected(std::io::stdout(), protected)?;
+        return Ok((output.to_path_buf(), None));
+    }
+    if protected.is_empty() {
+        return Ok((output.to_path_buf(), None));
+    }
+    let checked = crate::io::create_output(output, protected)?;
+    Ok((checked_handle_path(&checked), Some(checked)))
+}
+
+/// The path that names standard output, as htslib writes it.
+const STDOUT: &str = "-";
+
+/// Checks that standard output (`stdout`, its descriptor) is not one of the consumed regular
+/// inputs (`protected`), e.g. redirected to a table the rows were read from: htslib writes `-` to
+/// it, unchecked by any path. A pipe, or an unrelated file, is a valid output. (A shell that
+/// truncates a redirect does so before the command starts.)
+///
+/// # Errors
+///
+/// Returns an error if standard output is one of the inputs.
+fn check_stdout_not_protected(
+    stdout: impl std::os::fd::AsFd,
+    protected: &[crate::io::FileIdentity],
+) -> Result<()> {
+    if crate::io::FileIdentity::of_fd(stdout).is_some_and(|identity| protected.contains(&identity))
+    {
+        bail!(
+            "the standard output is the input region BED or evidence table; write to another path"
+        );
+    }
+    Ok(())
 }
 
 /// A path naming the open `file` itself (its descriptor, `/dev/fd/N`), for a library that opens
@@ -676,6 +735,247 @@ fn write_shard(
     }
     let wrote = writer.is_some();
     Ok((wrote, applied, applied_keys.len()))
+}
+
+/// A private directory beside `output_index` (in its directory, so on its file system) to build
+/// the index in (see [`build_index`]), removed when dropped. It is the owner's alone (mode
+/// `0700`), whatever the umask, so no one else can add an entry at the private index path.
+///
+/// # Errors
+///
+/// Returns an error if the directory cannot be created.
+fn index_staging(output_index: &Path) -> Result<tempfile::TempDir> {
+    let dir = output_index.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let context = || format!("failed to create a temporary directory in {}", dir.display());
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".winnowr-index-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let owner_only = || std::fs::Permissions::from_mode(0o700);
+        builder.permissions(owner_only());
+        let staging = builder.tempdir_in(dir).with_context(context)?;
+        // The umask applies to the mode asked for at creation (and may leave the owner unable
+        // to use the directory): set it exactly, before the output is written.
+        std::fs::set_permissions(staging.path(), owner_only()).with_context(context)?;
+        Ok(staging)
+    }
+    #[cfg(not(unix))]
+    builder.tempdir_in(dir).with_context(context)
+}
+
+/// Builds the index of `output` at a private path in `staging` (see [`index_staging`]), with the
+/// group and mode of the index it replaces, if any, then renames it to `output_index` (which
+/// [`check_index_replaceable`] checked could be replaced, before the output was written). htslib
+/// creates an index by its path, truncating whatever that path names when it opens it; the rename
+/// replaces the path itself instead, so a destination that came to name another file (e.g. a
+/// consumed input, through a symlink retargeted after it was checked) is never opened, let alone
+/// truncated.
+///
+/// # Errors
+///
+/// Returns an error if the index cannot be built, or it cannot be renamed to `output_index`: one
+/// that existed is then stale, and the error says to remove it.
+fn build_index(
+    output: &Path,
+    output_index: &Path,
+    staging: &tempfile::TempDir,
+    workers: u32,
+    index_type: IndexType,
+) -> Result<()> {
+    let name = output_index.file_name().unwrap_or(output_index.as_os_str());
+    let private = staging.path().join(name);
+    index::build(output, Some(private.as_path()), workers, index_type)
+        .map_err(|e| anyhow::anyhow!("failed to index {}: {e}", output.display()))?;
+    // A rerun keeps the group and mode of the index it replaces (as a write in place would); a
+    // new index keeps the ones it was created with. The group is set first, as changing it may
+    // clear mode bits.
+    if let Ok(existing) = std::fs::symlink_metadata(output_index)
+        && existing.is_file()
+    {
+        let context = || format!("failed to write {}", output_index.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::os::unix::fs::chown(&private, None, Some(existing.gid())).with_context(context)?;
+        }
+        std::fs::set_permissions(&private, existing.permissions()).with_context(context)?;
+    }
+    let existed = std::fs::symlink_metadata(output_index).is_ok();
+    std::fs::rename(&private, output_index).with_context(|| {
+        if existed {
+            format!(
+                "failed to replace {}, which is now stale (an index of the output as it was \
+                 before): remove it",
+                output_index.display()
+            )
+        } else {
+            format!("failed to write {}", output_index.display())
+        }
+    })
+}
+
+/// What stops an index from being replaced by rename (see [`replace_blocker`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplaceBlocker {
+    /// The index path is a directory, which a file cannot replace.
+    Directory,
+    /// The index path is a mount point (e.g. a bind-mounted file), which cannot be replaced.
+    MountPoint,
+    /// Its directory is not writable (nor searchable) by us.
+    NotWritable,
+    /// Its directory is sticky, and neither the index nor the directory is ours.
+    Sticky,
+    /// The index belongs to a group we cannot give the new index, so its group's access could
+    /// not be kept.
+    Group,
+}
+
+/// What [`replace_blocker`] decides from: who we are, and of the index's directory and the index.
+#[derive(Debug, Clone, Copy)]
+struct ReplaceFacts {
+    /// Our effective user ID.
+    euid: u32,
+    /// Whether we may write (and search) the directory.
+    writable: bool,
+    /// Whether the directory has the sticky bit.
+    sticky: bool,
+    /// The directory's owner.
+    directory_owner: u32,
+    /// The existing index (the entry itself, not what a symlink names), if any.
+    index: Option<IndexFacts>,
+}
+
+/// What [`replace_blocker`] needs to know of an existing index entry.
+#[derive(Debug, Clone, Copy)]
+struct IndexFacts {
+    /// Its owner.
+    owner: u32,
+    /// Whether it is a directory.
+    directory: bool,
+    /// Whether it is a mount point.
+    mount_point: bool,
+    /// Whether it is a regular file whose group we cannot give the new index (neither our
+    /// effective group nor one of our supplementary groups).
+    foreign_group: bool,
+}
+
+/// What stops an index from being replaced by rename, if anything (see [`ReplaceFacts`]): a
+/// rename cannot replace a directory or a mount point, and needs a writable directory, and, in a
+/// sticky one, an index or a directory of our own; the new index is given the old one's group,
+/// which must be one of ours. Root may replace any index that is neither a directory nor a mount
+/// point.
+fn replace_blocker(facts: &ReplaceFacts) -> Option<ReplaceBlocker> {
+    let index = facts.index.as_ref();
+    if index.is_some_and(|index| index.directory) {
+        Some(ReplaceBlocker::Directory)
+    } else if index.is_some_and(|index| index.mount_point) {
+        Some(ReplaceBlocker::MountPoint)
+    } else if facts.euid == 0 {
+        None
+    } else if !facts.writable {
+        Some(ReplaceBlocker::NotWritable)
+    } else if facts.sticky
+        && facts.directory_owner != facts.euid
+        && index.is_some_and(|index| index.owner != facts.euid)
+    {
+        Some(ReplaceBlocker::Sticky)
+    } else if index.is_some_and(|index| index.foreign_group) {
+        Some(ReplaceBlocker::Group)
+    } else {
+        None
+    }
+}
+
+/// Whether `path` (not following a symlink) is a mount point: the root of a mount, as Linux's
+/// `statx` reports it, or on another device than its directory (`directory_device`).
+#[cfg(unix)]
+fn is_mount_point(path: &Path, metadata: &std::fs::Metadata, directory_device: u64) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{AtFlags, StatxAttributes, StatxFlags};
+        let flags = AtFlags::NO_AUTOMOUNT | AtFlags::SYMLINK_NOFOLLOW;
+        if let Ok(statx) = rustix::fs::statx(rustix::fs::CWD, path, flags, StatxFlags::empty())
+            && statx.stx_attributes_mask.contains(StatxAttributes::MOUNT_ROOT)
+            && statx.stx_attributes.contains(StatxAttributes::MOUNT_ROOT)
+        {
+            return true;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
+    metadata.dev() != directory_device
+}
+
+/// Checks that `output_index` can be replaced by rename (see [`replace_blocker`]), before the
+/// output is opened, so a run that could not publish its index fails while an existing output and
+/// its index still match. This is a best effort: what changes after it (e.g. permissions) is
+/// reported when the index is renamed into place (see [`build_index`]). Not checked off Unix.
+///
+/// # Errors
+///
+/// Returns an error naming the index and why it cannot be replaced, or if its directory cannot be
+/// inspected.
+fn check_index_replaceable(output_index: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let dir =
+            output_index.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let directory = std::fs::metadata(dir)
+            .with_context(|| format!("failed to inspect {}", dir.display()))?;
+        let access = rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK;
+        // Only a denial counts: another failure of the check itself (e.g. `faccessat2` missing,
+        // or blocked by a sandbox with EPERM) leaves the rename to report any problem.
+        let denied = matches!(
+            rustix::fs::accessat(rustix::fs::CWD, dir, access, rustix::fs::AtFlags::EACCESS),
+            Err(rustix::io::Errno::ACCESS | rustix::io::Errno::ROFS)
+        );
+        let ours = |group: u32| {
+            group == rustix::process::getegid().as_raw()
+                || rustix::process::getgroups()
+                    .is_ok_and(|groups| groups.iter().any(|ours| ours.as_raw() == group))
+        };
+        let index = std::fs::symlink_metadata(output_index).ok().map(|index| IndexFacts {
+            owner: index.uid(),
+            directory: index.is_dir(),
+            mount_point: is_mount_point(output_index, &index, directory.dev()),
+            foreign_group: index.is_file() && !ours(index.gid()),
+        });
+        let facts = ReplaceFacts {
+            euid: rustix::process::geteuid().as_raw(),
+            writable: !denied,
+            sticky: directory.mode() & 0o1000 != 0,
+            directory_owner: directory.uid(),
+            index,
+        };
+        let reason = match replace_blocker(&facts) {
+            None => return Ok(()),
+            Some(ReplaceBlocker::Directory) => "it is a directory".to_string(),
+            Some(ReplaceBlocker::MountPoint) => "it is a mount point".to_string(),
+            Some(ReplaceBlocker::NotWritable) => {
+                format!("its directory {} is not writable", dir.display())
+            }
+            Some(ReplaceBlocker::Sticky) => format!(
+                "its directory {} is sticky, and neither it nor the directory is yours",
+                dir.display()
+            ),
+            Some(ReplaceBlocker::Group) => {
+                "it belongs to a group you are not in, whose access could not be kept".to_string()
+            }
+        };
+        bail!(
+            "the index {} cannot be replaced: {reason}; write to another path, or remove the \
+             index",
+            output_index.display()
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = output_index;
+        Ok(())
+    }
 }
 
 /// How [`write_scored_vcf`] writes `output`, by its suffix: its format, whether it is
@@ -1495,6 +1795,353 @@ mod tests {
         let error = format!("{:#}", result.unwrap_err());
         assert!(error.contains("is the input region BED"), "{error}");
         assert_eq!(std::fs::read(&bed).unwrap(), original);
+    }
+
+    /// `-` is given to htslib as is, which writes it to standard output, also when consumed
+    /// inputs are protected: it is never opened (or created) as a file named `-`. A named output
+    /// is given by the descriptor of the handle checked.
+    #[test]
+    fn the_serial_writer_writes_standard_output_with_protected_inputs() {
+        let dir = TempDir::new().unwrap();
+        let bed = dir.path().join("consumed.bed");
+        std::fs::write(&bed, b"chr1\t0\t100\n").unwrap();
+        let (_, identity) = crate::io::open_text_with_identity(&bed).unwrap();
+        let protected = [identity.unwrap()];
+        let (target, checked) = serial_target(Path::new("-"), &protected).unwrap();
+        assert_eq!(target, Path::new("-"));
+        assert!(checked.is_none());
+        let output = dir.path().join("out.vcf");
+        let (target, checked) = serial_target(&output, &protected).unwrap();
+        assert!(checked.is_some());
+        assert!(target.starts_with("/dev/fd"), "{}", target.display());
+        assert!(output.exists());
+    }
+
+    /// The index is built at a private path and renamed to its destination, never opened there:
+    /// a destination that names another file (e.g. through a symlink retargeted after it was
+    /// checked) is replaced, and that file is left as it was.
+    #[rstest]
+    fn the_index_is_published_without_opening_its_destination(
+        #[values("out.bcf", "out.vcf.gz")] name: &str,
+        #[values(false, true)] protect: bool,
+    ) {
+        let dir = TempDir::new().unwrap();
+        let vcf = input(&dir);
+        let bed = dir.path().join("consumed.bed");
+        std::fs::write(&bed, b"chr1\t0\t100\n").unwrap();
+        let (_, identity) = crate::io::open_text_with_identity(&bed).unwrap();
+        let protected: Vec<_> = identity.into_iter().filter(|_| protect).collect();
+        let other = dir.path().join("other.txt");
+        let original = b"another file";
+        std::fs::write(&other, original).unwrap();
+        let output = dir.path().join(name);
+        let index = scored_vcf_index(&output).unwrap();
+        std::os::unix::fs::symlink(&other, &index).unwrap();
+        write_scored_vcf(
+            &vcf,
+            &output,
+            HashMap::new(),
+            ScoredCalls::default(),
+            THREADS,
+            &protected,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), original);
+        assert!(!std::fs::symlink_metadata(&index).unwrap().file_type().is_symlink());
+        assert!(crate::vcf::has_index(&output));
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".winnowr-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    /// A run whose existing index cannot be replaced, as its directory is not writable (though
+    /// the output and its index are), fails before writing the output, leaving the output and its
+    /// index as they were. An unindexed output needs no rename, and is rewritten in place. (Run
+    /// as root, the modes do not restrict access, and the test only checks the write.)
+    #[cfg(unix)]
+    #[rstest]
+    fn an_index_in_a_directory_that_is_not_writable_fails_before_the_output_is_written(
+        #[values("out.bcf", "out.vcf.gz", "out.vcf")] name: &str,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let vcf = input(&dir);
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let output = locked.join(name);
+        let before = b"an existing output";
+        std::fs::write(&output, before).unwrap();
+        let index = scored_vcf_index(&output);
+        if let Some(index) = &index {
+            std::fs::write(index, b"its index").unwrap();
+        }
+        /// Restores write access to the directory when dropped, even as a failure unwinds.
+        struct Writable<'a>(&'a Path);
+        impl Drop for Writable<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _writable = Writable(&locked);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let restricted = tempfile::tempdir_in(&locked).is_err();
+        let result =
+            write_scored_vcf(&vcf, &output, HashMap::new(), ScoredCalls::default(), THREADS, &[]);
+        match (&index, restricted) {
+            (Some(index), true) => {
+                let error = format!("{:#}", result.unwrap_err());
+                assert!(error.contains("cannot be replaced"), "{error}");
+                assert!(error.contains("is not writable"), "{error}");
+                assert_eq!(std::fs::read(&output).unwrap(), before);
+                assert_eq!(std::fs::read(index).unwrap(), b"its index");
+            }
+            (None, true) => {
+                result.unwrap();
+                assert_ne!(std::fs::read(&output).unwrap(), before);
+            }
+            // Run as root: nothing is restricted.
+            (_, false) => result.unwrap(),
+        }
+    }
+
+    /// The rules for replacing an index by rename: it must be neither a directory nor a mount
+    /// point; its directory must be writable, and, if the directory is sticky, the index or the
+    /// directory must be ours; and its group must be one of ours. Root may replace any index
+    /// that is neither a directory nor a mount point.
+    #[test]
+    fn the_index_replacement_rules() {
+        let (us, them) = (1000, 2000);
+        let index =
+            IndexFacts { owner: us, directory: false, mount_point: false, foreign_group: false };
+        let base = ReplaceFacts {
+            euid: us,
+            writable: true,
+            sticky: false,
+            directory_owner: us,
+            index: Some(index),
+        };
+        let blocker = |facts: ReplaceFacts| replace_blocker(&facts);
+        let with_index = |index: IndexFacts| ReplaceFacts { index: Some(index), ..base };
+        let root = |facts: ReplaceFacts| ReplaceFacts { euid: 0, ..facts };
+        assert_eq!(blocker(base), None);
+        // A new index has no owner or group to check: the directory need only be writable.
+        let new = ReplaceFacts { index: None, sticky: true, directory_owner: them, ..base };
+        assert_eq!(blocker(new), None);
+        assert_eq!(
+            blocker(ReplaceFacts { writable: false, ..new }),
+            Some(ReplaceBlocker::NotWritable)
+        );
+        assert_eq!(
+            blocker(ReplaceFacts { writable: false, ..base }),
+            Some(ReplaceBlocker::NotWritable)
+        );
+        // Sticky: the index or the directory must be ours.
+        let sticky = ReplaceFacts { sticky: true, directory_owner: them, ..base };
+        assert_eq!(blocker(sticky), None);
+        assert_eq!(
+            blocker(ReplaceFacts {
+                directory_owner: us,
+                ..with_index(IndexFacts { owner: them, ..index })
+            }),
+            None
+        );
+        let foreign = ReplaceFacts {
+            sticky: true,
+            directory_owner: them,
+            ..with_index(IndexFacts { owner: them, ..index })
+        };
+        assert_eq!(blocker(foreign), Some(ReplaceBlocker::Sticky));
+        assert_eq!(blocker(root(foreign)), None);
+        // The group must be one we can give the new index.
+        let group = with_index(IndexFacts { foreign_group: true, ..index });
+        assert_eq!(blocker(group), Some(ReplaceBlocker::Group));
+        assert_eq!(blocker(root(group)), None);
+        // A directory or a mount point cannot be replaced, even by root.
+        let directory = with_index(IndexFacts { directory: true, ..index });
+        assert_eq!(blocker(root(directory)), Some(ReplaceBlocker::Directory));
+        let mount_point = with_index(IndexFacts { mount_point: true, ..index });
+        assert_eq!(blocker(root(mount_point)), Some(ReplaceBlocker::MountPoint));
+    }
+
+    /// A directory at the index path fails the run before the output is written; a symlink to a
+    /// directory, which a rename replaces, does not.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_at_the_index_path_fails_before_the_output_is_written() {
+        let dir = TempDir::new().unwrap();
+        let vcf = input(&dir);
+        let output = dir.path().join("out.bcf");
+        let before = b"an existing output";
+        std::fs::write(&output, before).unwrap();
+        let index = scored_vcf_index(&output).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        let error =
+            write_scored_vcf(&vcf, &output, HashMap::new(), ScoredCalls::default(), THREADS, &[])
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("cannot be replaced: it is a directory"), "{error}");
+        assert_eq!(std::fs::read(&output).unwrap(), before);
+        assert!(index.is_dir());
+        std::fs::remove_dir(&index).unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &index).unwrap();
+        check_index_replaceable(&index).unwrap();
+    }
+
+    /// A rerun keeps the group of the index it replaces, as a write in place would: here one of
+    /// our supplementary groups, other than our effective one. Skipped without such a group.
+    #[cfg(unix)]
+    #[test]
+    fn a_rerun_keeps_the_group_of_the_index_it_replaces() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let egid = rustix::process::getegid().as_raw();
+        let groups = rustix::process::getgroups().unwrap_or_default();
+        let Some(group) = groups.iter().map(|group| group.as_raw()).find(|group| *group != egid)
+        else {
+            eprintln!("skipped: no supplementary group other than the effective one");
+            return;
+        };
+        let dir = TempDir::new().unwrap();
+        let vcf = input(&dir);
+        let output = dir.path().join("out.bcf");
+        let index = scored_vcf_index(&output).unwrap();
+        let write = || {
+            write_scored_vcf(&vcf, &output, HashMap::new(), ScoredCalls::default(), THREADS, &[])
+                .unwrap();
+        };
+        write();
+        if std::os::unix::fs::chown(&index, None, Some(group)).is_err() {
+            eprintln!("skipped: cannot give the index group {group}");
+            return;
+        }
+        std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o640)).unwrap();
+        write();
+        let metadata = std::fs::metadata(&index).unwrap();
+        assert_eq!(metadata.gid(), group);
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
+    }
+
+    /// An index in a sticky directory that neither it nor the directory is ours cannot be
+    /// replaced, and is reported as such. The condition needs a file another user owns in a
+    /// sticky directory another user owns, which a test cannot create: one is looked for in
+    /// `/tmp`, and the test is skipped without one, or as root.
+    #[cfg(unix)]
+    #[test]
+    fn an_index_in_a_sticky_directory_owned_by_others_cannot_be_replaced() {
+        use std::os::unix::fs::MetadataExt;
+        let euid = rustix::process::geteuid();
+        let tmp = Path::new("/tmp");
+        let Ok(directory) = std::fs::metadata(tmp) else { return };
+        if euid.is_root() || directory.mode() & 0o1000 == 0 || directory.uid() == euid.as_raw() {
+            eprintln!("skipped: needs a sticky /tmp owned by another user, and not root");
+            return;
+        }
+        let foreign = std::fs::read_dir(tmp).ok().into_iter().flatten().flatten().find(|entry| {
+            entry
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && metadata.uid() != euid.as_raw())
+        });
+        let Some(foreign) = foreign else {
+            eprintln!("skipped: no file of another user in /tmp");
+            return;
+        };
+        let before = std::fs::symlink_metadata(foreign.path()).unwrap();
+        let error = check_index_replaceable(&foreign.path()).unwrap_err().to_string();
+        assert!(error.contains("cannot be replaced"), "{error}");
+        assert!(error.contains("sticky"), "{error}");
+        let after = std::fs::symlink_metadata(foreign.path()).unwrap();
+        assert_eq!((before.len(), before.mtime()), (after.len(), after.mtime()));
+    }
+
+    /// `-o -` is refused when standard output is a consumed input (e.g. redirected to the table
+    /// read), and allowed when it is a pipe or an unrelated file.
+    #[cfg(unix)]
+    #[test]
+    fn standard_output_is_checked_against_the_consumed_inputs() {
+        let dir = TempDir::new().unwrap();
+        let table = dir.path().join("pileup.tsv");
+        std::fs::write(&table, b"evidence\n").unwrap();
+        let (_, identity) = crate::io::open_text_with_identity(&table).unwrap();
+        let protected = [identity.unwrap()];
+        let consumed = std::fs::OpenOptions::new().append(true).open(&table).unwrap();
+        let error = check_stdout_not_protected(&consumed, &protected).unwrap_err().to_string();
+        assert!(error.contains("standard output is the input"), "{error}");
+        let unrelated = std::fs::File::create(dir.path().join("out.vcf")).unwrap();
+        check_stdout_not_protected(&unrelated, &protected).unwrap();
+        let (_, writer) = std::io::pipe().unwrap();
+        check_stdout_not_protected(&writer, &protected).unwrap();
+        assert_eq!(std::fs::read(&table).unwrap(), b"evidence\n");
+    }
+
+    /// A rerun keeps the mode of the index it replaces, as a write in place would.
+    #[cfg(unix)]
+    #[rstest]
+    fn a_rerun_keeps_the_mode_of_the_index_it_replaces(
+        #[values("out.bcf", "out.vcf.gz")] name: &str,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let vcf = input(&dir);
+        let output = dir.path().join(name);
+        let index = scored_vcf_index(&output).unwrap();
+        let write = || {
+            write_scored_vcf(&vcf, &output, HashMap::new(), ScoredCalls::default(), THREADS, &[])
+                .unwrap();
+        };
+        write();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let fresh = mode(&index);
+        std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write();
+        assert_eq!(mode(&index), 0o600);
+        std::fs::remove_file(&index).unwrap();
+        write();
+        assert_eq!(mode(&index), fresh);
+    }
+
+    /// The index staging directory is exactly the owner's (mode `0700`), even under a umask
+    /// that removes the owner's own bits from the mode asked for. Run in a child, as the umask
+    /// is the process's.
+    #[cfg(unix)]
+    #[test]
+    fn the_index_staging_directory_is_owner_only_under_any_umask() {
+        let dir = TempDir::new().unwrap();
+        let mut processes = crate::testing::TestProcesses::default();
+        processes.spawn_test(
+            "scoring::tests::index_staging_umask_child",
+            [("WINNOWR_STAGING_UMASK_CHILD", dir.path().as_os_str())],
+            &dir.path().join("child.log"),
+        );
+        processes.wait_for_success(std::time::Duration::from_secs(10));
+    }
+
+    /// Child of [`the_index_staging_directory_is_owner_only_under_any_umask`].
+    #[cfg(unix)]
+    #[test]
+    fn index_staging_umask_child() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(dir) = std::env::var_os("WINNOWR_STAGING_UMASK_CHILD") else { return };
+        rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o100));
+        let staging = index_staging(&Path::new(&dir).join("out.bcf.csi")).unwrap();
+        let mode = std::fs::metadata(staging.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+        crate::testing::child_body_ran();
+    }
+
+    /// The index staging directory is the owner's alone, whatever the umask, so no one else
+    /// can add an entry at the private index path.
+    #[cfg(unix)]
+    #[test]
+    fn the_index_staging_directory_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let staging = index_staging(&dir.path().join("out.bcf.csi")).unwrap();
+        let mode = std::fs::metadata(staging.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{mode:o}");
     }
 
     /// Whether `write_scored_vcf` writes `vcf` to `name` in parallel shards.

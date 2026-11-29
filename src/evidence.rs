@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use crate::alignment_provenance::{
     AlignmentProvenance, AlignmentTags, LINE_PREFIX, LazySource, resolve_reads,
 };
-use crate::io::{open_regular_table, open_table};
+use crate::io::TableInput;
 
 /// A kind of read evidence, as the settings it is measured with (e.g.
 /// [`crate::strlen::StrlenOptions`]), which are written as text (see [`fmt::Display`] and
@@ -57,6 +57,9 @@ pub struct EvidenceTables<E: Evidence> {
     pub rows: Vec<E::Row>,
     /// How the reads were aligned, as the tables record it (`None` if none does).
     pub alignment: Option<AlignmentProvenance>,
+    /// The identities of the regular files the rows were read from, taken from the handles that
+    /// supplied them (see [`TableInput::into_reader_with_identity`]); streams have none.
+    pub identities: Vec<crate::io::FileIdentity>,
 }
 
 impl<E: Evidence> EvidenceTables<E> {
@@ -64,7 +67,14 @@ impl<E: Evidence> EvidenceTables<E> {
     /// here.
     #[must_use]
     pub fn new(options: E, rows: Vec<E::Row>) -> Self {
-        EvidenceTables { options, rows, alignment: None }
+        EvidenceTables { options, rows, alignment: None, identities: Vec::new() }
+    }
+
+    /// The tables without the identities of the files read, to compare their contents.
+    #[cfg(test)]
+    #[must_use]
+    pub fn without_identities(self) -> Self {
+        EvidenceTables { identities: Vec::new(), ..self }
     }
 }
 
@@ -93,7 +103,7 @@ struct Prelude<S> {
 /// is repeated or not a JSON object of strings with unique keys.
 fn read_prelude<S>(
     path: &Path,
-    reader: &mut impl std::io::BufRead,
+    reader: &mut (impl std::io::BufRead + ?Sized),
     settings_prefix: Option<&str>,
     read_alignment: bool,
     mut parse_settings: impl FnMut(&str, usize) -> Result<S>,
@@ -166,7 +176,8 @@ pub fn read_tables<E: Evidence>(paths: &[impl AsRef<Path>]) -> Result<EvidenceTa
 }
 
 /// Reads evidence rows, applying tag overrides to each file before shard agreement.
-/// `none` skips provenance, but still validates settings, column headers and rows.
+/// `none` skips provenance, but still validates settings, column headers and rows. Each table is
+/// opened once, as its rows are read (see [`TableInput`]).
 ///
 /// # Errors
 ///
@@ -175,32 +186,112 @@ pub fn read_tables_with_tags<E: Evidence>(
     paths: &[impl AsRef<Path>],
     tags: Option<&AlignmentTags>,
 ) -> Result<EvidenceTables<E>> {
-    read_tables_checked(paths, tags, |_, _| Ok(()))
+    let inputs = paths.iter().map(|path| EvidenceInput::open(path.as_ref()));
+    read_tables_checked(inputs, tags, |_, _, _| Ok(()))
 }
 
-/// Reads rows and checks each file's effective provenance against its preflight snapshot.
+/// An evidence table that scoring reads rows from, opened once (see [`TableInput`]), with the
+/// alignment provenance that scoring preflight read from it, through the same handle.
+#[derive(Debug)]
+pub struct EvidenceInput {
+    /// The table.
+    input: TableInput,
+    /// The effective provenance (after tag overrides) preflight read from the table, `None` if
+    /// it read none (e.g. of a stream, whose provenance is read with its rows).
+    preflight: Option<Option<AlignmentProvenance>>,
+}
+
+impl EvidenceInput {
+    /// Opens the table at `path` (see [`TableInput::open`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`TableInput::open`].
+    pub fn open(path: &Path) -> Result<Self> {
+        Ok(Self { input: TableInput::open(path)?, preflight: None })
+    }
+
+    /// Wraps an opened table.
+    #[cfg(test)]
+    pub(crate) fn from_input(input: TableInput) -> Self {
+        Self { input, preflight: None }
+    }
+
+    /// The path the table was given as.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.input.path()
+    }
+
+    /// The identity of the regular file opened (see [`TableInput::identity`]).
+    #[must_use]
+    pub fn identity(&self) -> Option<crate::io::FileIdentity> {
+        self.input.identity()
+    }
+
+    /// The provenance scoring preflight read from the table (see [`EvidenceInput::observe`]),
+    /// `None` if it read none.
+    #[must_use]
+    pub fn preflight(&self) -> Option<&Option<AlignmentProvenance>> {
+        self.preflight.as_ref()
+    }
+
+    /// Observes the alignment provenance the table records, before its column header, applying
+    /// tag overrides, and keeps it as the table's preflight provenance. Only a regular file is
+    /// read, from its start, and rewound for its rows; a stream is left unread for its one row
+    /// read, which establishes its provenance, with a warning.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the table cannot be read, or its provenance or tags are malformed.
+    pub fn observe(&mut self, tags: Option<&AlignmentTags>) -> Result<AlignmentObservation> {
+        let observation = observe_input(&mut self.input, tags)?;
+        match &observation {
+            AlignmentObservation::Regular(alignment) => self.preflight = Some(alignment.clone()),
+            AlignmentObservation::Skipped if !matches!(tags, Some(AlignmentTags::None)) => {
+                log::warn!(
+                    "{} is not a regular file, so the alignment provenance it records is not \
+                     read before scoring",
+                    self.path().display()
+                );
+            }
+            AlignmentObservation::Skipped => {}
+        }
+        Ok(observation)
+    }
+}
+
+/// Reads rows (each table opened once, see [`TableInput`]) and checks each file's effective
+/// provenance with `check`, which is given the file's path, its preflight provenance (see
+/// [`EvidenceInput::preflight`]) and the provenance read with its rows.
 ///
 /// # Errors
 ///
-/// Returns table validation errors or an error from `check`.
+/// Returns an error if no table is given or a table cannot be opened, table validation errors,
+/// or an error from `check`.
 pub fn read_tables_checked<E: Evidence>(
-    paths: &[impl AsRef<Path>],
+    inputs: impl IntoIterator<Item = Result<EvidenceInput>>,
     tags: Option<&AlignmentTags>,
-    mut check: impl FnMut(&Path, Option<&AlignmentProvenance>) -> Result<()>,
+    mut check: impl FnMut(
+        &Path,
+        Option<&Option<AlignmentProvenance>>,
+        Option<&AlignmentProvenance>,
+    ) -> Result<()>,
 ) -> Result<EvidenceTables<E>> {
-    if paths.is_empty() {
-        bail!("no {} tables given", E::NAME);
-    }
     let mut rows = Vec::new();
     // The rows kept, by the hash of their key: the hash (so the table grows without hashing keys
     // again) and the index into `rows`, whose key is compared, so no key is copied.
     let hasher = std::hash::RandomState::new();
     let mut seen: hashbrown::HashTable<(u64, usize)> = hashbrown::HashTable::new();
-    let mut options: Option<(E, &Path)> = None;
+    let mut options: Option<(E, std::path::PathBuf)> = None;
     let mut alignments = Vec::new();
-    for path in paths {
-        let path = path.as_ref();
-        let mut reader = open_table(path)?;
+    let mut identities = Vec::new();
+    for input in inputs {
+        let EvidenceInput { input, preflight } = input?;
+        let path = input.path().to_path_buf();
+        let path = path.as_path();
+        let (mut reader, identity) = input.into_reader_with_identity()?;
+        identities.extend(identity);
         let Prelude { settings, alignment, header, line_number } = read_prelude(
             path,
             &mut reader,
@@ -217,14 +308,14 @@ pub fn read_tables_checked<E: Evidence>(
         }
         let name = path.display().to_string();
         let effective = resolve_table_alignment(vec![(name.clone(), alignment.clone())], tags)?;
-        check(path, effective.as_ref())?;
+        check(path, preflight.as_ref(), effective.as_ref())?;
         alignments.push((name, alignment));
         let Some(table_options) = settings.or(E::UNRECORDED) else {
             bail!("{} has no {} line", path.display(), E::SETTINGS_PREFIX);
         };
-        match options {
-            None => options = Some((table_options, path)),
-            Some((first, first_path)) if first != table_options => bail!(
+        match &options {
+            None => options = Some((table_options, path.to_path_buf())),
+            Some((first, first_path)) if *first != table_options => bail!(
                 "the {} tables were measured with different {}: {} with {first}, {} with \
                  {table_options}",
                 E::NAME,
@@ -253,9 +344,9 @@ pub fn read_tables_checked<E: Evidence>(
             }
         }
     }
-    let (options, _) = options.expect("at least one table was read");
+    let Some((options, _)) = options else { bail!("no {} tables given", E::NAME) };
     let alignment = resolve_table_alignment(alignments, tags)?;
-    Ok(EvidenceTables { options, rows, alignment })
+    Ok(EvidenceTables { options, rows, alignment, identities })
 }
 
 /// The provenance of a table's `##alignment=` line (`json`, after the prefix).
@@ -283,56 +374,104 @@ pub fn read_alignment(paths: &[impl AsRef<Path>]) -> Result<Option<AlignmentProv
 }
 
 /// What scoring preflight observed of one evidence table's alignment provenance (see
-/// [`observe_alignment_with_tags`]).
+/// [`EvidenceInput::observe`] and [`observe_alignment_with_identity`]).
 #[derive(Debug, PartialEq)]
 pub enum AlignmentObservation {
     /// Nothing was read: the table is not a regular file (e.g. a pipe, read only once, with its
-    /// rows), or provenance is disabled (`--alignment-tags none`).
+    /// rows, if they are read at all), or provenance is disabled (`--alignment-tags none`). Its
+    /// provenance is not known, which is not the same as known to be missing.
     Skipped,
     /// The effective provenance (after tag overrides) of a regular file, read from the same
     /// opened handle that showed it is one; `None` if it records none.
     Regular(Option<AlignmentProvenance>),
 }
 
-/// Observes the alignment provenance a table records, before its column header, applying tag
-/// overrides. Only a regular file is read (see [`crate::io::open_regular_table`]); inputs already
-/// known to be nonregular are skipped, with a warning, without being opened. If an initially
-/// regular path opens as nonregular, inspection fails immediately. Opening a raced FIFO may still
-/// release its producer, but the error prevents a later row read from waiting for that producer.
+/// Observes the alignment provenance a table whose rows are not read records (a metadata-only
+/// inspection), applying tag overrides: a regular file is opened once, and only its lines before
+/// the column header are read. An input that is not a regular file when classified (e.g. a pipe)
+/// is not opened, with a warning, and its provenance is reported as not read, not as missing. A
+/// regular file replaced by a pipe after it is classified is opened without waiting, which may
+/// release a producer that its rows were never going to be read for, so it fails the run at once
+/// rather than leaving that producer broken while scoring goes on (e.g. to wait for another
+/// stream the same producer was to feed next). With `none`, nothing is opened. Returned with the
+/// identity of the regular file whose handle supplied the provenance (see
+/// [`crate::io::FileIdentity`]), `None` if nothing was read from one.
 ///
 /// # Errors
 ///
-/// Returns an error if the table cannot be read, changes to a nonregular type while being opened,
-/// or its provenance or tags are malformed.
+/// Returns an error if the table cannot be read, is a regular file replaced by a pipe while being
+/// opened, or its provenance or tags are malformed.
+pub fn observe_alignment_with_identity(
+    path: &Path,
+    tags: Option<&AlignmentTags>,
+) -> Result<(AlignmentObservation, Option<crate::io::FileIdentity>)> {
+    if matches!(tags, Some(AlignmentTags::None)) {
+        return Ok((AlignmentObservation::Skipped, None));
+    }
+    let input = TableInput::open(path)?;
+    let identity = input.identity();
+    let observation = observe_unused(input, tags)?;
+    let identity = identity.filter(|_| matches!(observation, AlignmentObservation::Regular(_)));
+    Ok((observation, identity))
+}
+
+/// [`observe_alignment_with_identity`], without the identity.
+///
+/// # Errors
+///
+/// Returns the errors of [`observe_alignment_with_identity`].
+#[cfg(test)]
 pub fn observe_alignment_with_tags(
     path: &Path,
     tags: Option<&AlignmentTags>,
 ) -> Result<AlignmentObservation> {
-    observe_alignment_with(path, tags, open_regular_table)
+    observe_alignment_with_identity(path, tags).map(|(observation, _)| observation)
 }
 
-/// [`observe_alignment_with_tags`], opening the table with `open` (as
-/// [`crate::io::open_regular_table`] does), so tests can act on the path once it is opened.
-fn observe_alignment_with<F>(
-    path: &Path,
+/// [`observe_alignment_with_identity`] of an opened table.
+///
+/// # Errors
+///
+/// Returns the errors of [`observe_alignment_with_identity`].
+fn observe_unused(
+    mut input: TableInput,
     tags: Option<&AlignmentTags>,
-    open: F,
-) -> Result<AlignmentObservation>
-where
-    F: FnOnce(&Path) -> Result<Option<Box<dyn std::io::BufRead>>>,
-{
+) -> Result<AlignmentObservation> {
+    let path = input.path().to_path_buf();
+    if input.is_raced() {
+        bail!("{} changed type while being opened: expected a regular file", path.display());
+    }
+    let observation = observe_input(&mut input, tags)?;
+    if observation == AlignmentObservation::Skipped {
+        log::warn!(
+            "{} is not a regular file, so the alignment provenance it records is not read (no \
+             model uses its rows)",
+            path.display()
+        );
+    }
+    Ok(observation)
+}
+
+/// The effective provenance `input` records, read from its start if it is a regular file (and
+/// then rewound); [`AlignmentObservation::Skipped`] for a stream, which is not read, or with
+/// `none`.
+///
+/// # Errors
+///
+/// Returns an error if the table cannot be read, or its provenance or tags are malformed.
+fn observe_input(
+    input: &mut TableInput,
+    tags: Option<&AlignmentTags>,
+) -> Result<AlignmentObservation> {
     if matches!(tags, Some(AlignmentTags::None)) {
         return Ok(AlignmentObservation::Skipped);
     }
-    let Some(mut reader) = open(path)? else {
-        log::warn!(
-            "{} is not a regular file, so the alignment provenance it records is not read \
-             before scoring",
-            path.display()
-        );
+    let path = input.path().to_path_buf();
+    let Some(prelude) =
+        input.inspect(|reader| read_prelude(&path, reader, None, true, |_, _| Ok(())))?
+    else {
         return Ok(AlignmentObservation::Skipped);
     };
-    let prelude = read_prelude(path, &mut reader, None, true, |_, _| Ok(()))?;
     let sources = vec![(path.display().to_string(), prelude.alignment)];
     Ok(AlignmentObservation::Regular(resolve_table_alignment(sources, tags)?))
 }
@@ -489,20 +628,27 @@ mod tests {
         );
     }
 
-    /// Run in a child, so a regression that reads the path again (and waits for a writer) fails,
-    /// not hangs.
+    /// A pileup table of one row recording `alignment`, as text.
+    fn pileup_text(alignment: &AlignmentProvenance, chrom: &str) -> String {
+        format!(
+            "{}default\n{LINE_PREFIX}{}\n{}\n{chrom}\t1000\tA\tC\t3\t0\t0\t2\t0\t0\t1\t0\t0\t0\n",
+            PileupOptions::SETTINGS_PREFIX,
+            alignment.to_json(),
+            PileupOptions::COLUMNS.join("\t")
+        )
+    }
+
+    /// The rows and provenance of a table opened as a regular file come from that file, whether
+    /// its path is replaced before preflight reads its provenance, or again before its rows are
+    /// read (here by a FIFO, which nothing must open). Run in a child, so a regression that reads
+    /// the path again (and waits for a writer) fails, not hangs.
     #[cfg(unix)]
     #[test]
     fn regular_observation_survives_path_replacement_by_a_fifo() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("regular.tsv");
-        write_table::<PileupOptions>(
-            &path,
-            PileupOptions::default(),
-            Some(&crate::testing::bwa_provenance("primary")),
-            std::iter::empty(),
-        )
-        .unwrap();
+        std::fs::write(&path, pileup_text(&crate::testing::bwa_provenance("primary"), "chr1"))
+            .unwrap();
         let log = dir.path().join("child.log");
         let mut processes = crate::testing::TestProcesses::default();
         let envs = [("WINNOWR_EVIDENCE_REPLACED_PATH", &path)];
@@ -515,15 +661,136 @@ mod tests {
     #[test]
     fn replaced_observation_child() {
         let Some(path) = std::env::var_os("WINNOWR_EVIDENCE_REPLACED_PATH") else { return };
+        let path = Path::new(&path);
         let expected = crate::testing::bwa_provenance("primary");
-        let observation = observe_alignment_with(Path::new(&path), None, |path| {
-            let reader = open_regular_table(path)?;
-            std::fs::remove_file(path)?;
-            assert!(std::process::Command::new("mkfifo").arg(path).status()?.success());
-            Ok(reader)
+        let mut input = EvidenceInput::open(path).unwrap();
+        let staged = path.with_extension("staged");
+        std::fs::write(&staged, pileup_text(&crate::testing::bwa_provenance("keep-alt"), "chr2"))
+            .unwrap();
+        std::fs::rename(&staged, path).unwrap();
+        assert_eq!(
+            input.observe(None).unwrap(),
+            AlignmentObservation::Regular(Some(expected.clone()))
+        );
+        std::fs::remove_file(path).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(path).status().unwrap().success());
+        let tables =
+            read_tables_checked::<PileupOptions>([Ok(input)], None, |_, preflight, loaded| {
+                assert_eq!(preflight, Some(&Some(expected.clone())));
+                assert_eq!(loaded, Some(&expected));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(tables.alignment, Some(expected));
+        assert_eq!(tables.rows.len(), 1);
+        assert_eq!(PileupOptions::row_key(&tables.rows[0]).0, "chr1");
+        crate::testing::child_body_ran();
+    }
+
+    /// A required table whose path is replaced by a FIFO after it is classified as a regular
+    /// file, and before it is opened, is kept: preflight does not read (or close) it, and its
+    /// one producer supplies its rows and provenance, whatever their compression. Run in a child
+    /// under a deadline, so a regression that reopens the path fails, not hangs.
+    #[cfg(unix)]
+    #[rstest::rstest]
+    fn raced_streams_are_not_opened_and_discarded_by_preflight(
+        #[values("plain", "gzip", "concatenated", "bgzf")] format: &str,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raced.tsv");
+        std::fs::write(&path, pileup_text(&crate::testing::bwa_provenance("primary"), "chr1"))
+            .unwrap();
+        let log = dir.path().join("child.log");
+        let mut processes = crate::testing::TestProcesses::default();
+        let envs = [
+            ("WINNOWR_EVIDENCE_RACED_PATH", path.as_os_str()),
+            ("WINNOWR_EVIDENCE_RACED_FORMAT", std::ffi::OsStr::new(format)),
+        ];
+        processes.spawn_test("evidence::tests::raced_stream_child", envs, &log);
+        processes.wait_for_success(std::time::Duration::from_secs(10));
+    }
+
+    /// Child of [`raced_streams_are_not_opened_and_discarded_by_preflight`].
+    #[cfg(unix)]
+    #[test]
+    fn raced_stream_child() {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let Some(path) = std::env::var_os("WINNOWR_EVIDENCE_RACED_PATH") else { return };
+        let path = Path::new(&path);
+        let format = std::env::var("WINNOWR_EVIDENCE_RACED_FORMAT").unwrap();
+        let streamed = crate::testing::bwa_provenance("keep-alt");
+        let text = pileup_text(&streamed, "chr2");
+        let bytes = crate::testing::encoded_table(&format, text.as_bytes());
+        let mut producer = None;
+        let input = crate::io::TableInput::open_with(path, || {
+            std::fs::remove_file(path).unwrap();
+            assert!(std::process::Command::new("mkfifo").arg(path).status().unwrap().success());
+            // A producer waiting in its open, released by the input's: a reader held meanwhile
+            // lets the producer's open return at once.
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .unwrap();
+            producer = Some(std::fs::OpenOptions::new().write(true).open(path).unwrap());
+            drop(held);
         })
         .unwrap();
-        assert_eq!(observation, AlignmentObservation::Regular(Some(expected)));
+        let mut input = EvidenceInput::from_input(input);
+        assert_eq!(input.observe(None).unwrap(), AlignmentObservation::Skipped);
+        assert_eq!(input.preflight(), None);
+        let mut producer = producer.unwrap();
+        let writer = std::thread::spawn(move || producer.write_all(&bytes).unwrap());
+        let tables =
+            read_tables_checked::<PileupOptions>([Ok(input)], None, |_, preflight, loaded| {
+                assert_eq!(preflight, None);
+                assert_eq!(loaded, Some(&streamed));
+                Ok(())
+            })
+            .unwrap();
+        writer.join().unwrap();
+        assert_eq!(tables.alignment, Some(streamed));
+        assert_eq!(PileupOptions::row_key(&tables.rows[0]).0, "chr2");
+        crate::testing::child_body_ran();
+    }
+
+    /// A table whose rows no model reads, replaced by a FIFO between its classification as a
+    /// regular file and its opening, is not read and nothing waits for a producer. Its
+    /// observation fails the run at once, as its opening may have released a producer. Run in a
+    /// child under a deadline, so a regression that waits for a producer fails, not hangs.
+    #[cfg(unix)]
+    #[test]
+    fn a_raced_provenance_only_stream_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unused.tsv");
+        std::fs::write(&path, pileup_text(&crate::testing::bwa_provenance("primary"), "chr1"))
+            .unwrap();
+        let mut processes = crate::testing::TestProcesses::default();
+        let envs = [("WINNOWR_EVIDENCE_UNUSED_RACED_PATH", &path)];
+        processes.spawn_test(
+            "evidence::tests::raced_provenance_only_child",
+            envs,
+            &dir.path().join("child.log"),
+        );
+        processes.wait_for_success(std::time::Duration::from_secs(10));
+    }
+
+    /// Child of [`a_raced_provenance_only_stream_is_not_read`].
+    #[cfg(unix)]
+    #[test]
+    fn raced_provenance_only_child() {
+        let Some(path) = std::env::var_os("WINNOWR_EVIDENCE_UNUSED_RACED_PATH") else { return };
+        let path = Path::new(&path);
+        let mut input = TableInput::open_with(path, || {
+            std::fs::remove_file(path).unwrap();
+            assert!(std::process::Command::new("mkfifo").arg(path).status().unwrap().success());
+        })
+        .unwrap();
+        assert!(input.is_raced());
+        assert_eq!(observe_input(&mut input, None).unwrap(), AlignmentObservation::Skipped);
+        let error = observe_unused(input, None).unwrap_err().to_string();
+        assert!(error.contains("changed type while being opened"), "{error}");
         crate::testing::child_body_ran();
     }
 

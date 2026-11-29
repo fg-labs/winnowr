@@ -1346,7 +1346,11 @@ mod tests {
         let read_back = read_tables::<StrlenOptions>(&[&path]).unwrap();
         let rows = sites_to_rows(&[site]);
         let expected = Some(alignment.clone());
-        assert_eq!(read_back, StrlenTables { options, rows: rows.clone(), alignment: expected });
+        assert_eq!(read_back.identities.len(), 1);
+        let identities = read_back.identities.clone();
+        let expected =
+            StrlenTables { options, rows: rows.clone(), alignment: expected, identities };
+        assert_eq!(read_back, expected);
         assert_eq!(crate::evidence::read_alignment(&[&path]).unwrap(), Some(alignment));
         // Rounded as written: the mean MAPQ (7 + 60 + 60) / 3 to one decimal.
         assert_eq!(rows[0].mean_mapq, 42.3);
