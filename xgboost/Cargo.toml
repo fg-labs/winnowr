@@ -52,7 +52,7 @@ cc = "1.11.2"
 cmake = "0.1.58"
 
 [dev-dependencies]
-rstest = "0.28.0"
+rstest = "0.29.0"
 
 # docs.rs documents Linux only, since the crate supports only macOS and Linux; build.rs skips the
 # XGBoost build there.
