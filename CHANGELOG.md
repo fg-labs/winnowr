@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## [0.1.3] - 2026-11-29
 
+### Upgrade notes
+
+- `score --alignments` now keeps all its work within `-t` threads ([#44](https://github.com/fg-labs/winnowr/pull/44)). In 0.1.2 and earlier it could run up to twice `-t` threads, so `-t N/2` kept it within N cores. To use N cores, now pass `-t N`: `-t N/2` would leave half the cores idle. See [Threads](https://winnowr.readthedocs.io/en/latest/user-guide/performance.html#threads).
+
 ### Bug Fixes
 
 - Harden alignment provenance and table reads after review ([#47](https://github.com/fg-labs/winnowr/pull/47))
