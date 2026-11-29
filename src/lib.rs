@@ -30,6 +30,7 @@ mod feature_source;
 mod features;
 mod fitting;
 mod gvcf;
+mod haplotype_alleles;
 mod io;
 mod labels;
 mod model;

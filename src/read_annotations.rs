@@ -39,9 +39,10 @@ const MAX_READS_LIMIT: u64 = u64::MAX / (254 * 254);
 /// [`crate::pileup::PileupOptions`], but `mapqN` is here the lowest MAPQ a read is counted at,
 /// where the pileup's is the lowest MAPQ of its high bin (see [`crate::read_settings`]). The
 /// flank is both the bases on each side of a call's REF within which a read counts towards its
-/// depth, and the aligned bases an indel read needs outside each end of the repeat tract to be
-/// counted at an allele. `maxreadsN` caps only these annotations, not pileup or strlen evidence;
-/// omitting it always means [`LEGACY_MAX_READS`].
+/// depth, and how far outside each end of the record's allele window the anchors are, between
+/// which a read is compared with each allele (see [`crate::haplotype_alleles`]); a base below the
+/// base quality matches any allele's. `maxreadsN` caps only these annotations, not pileup or
+/// strlen evidence; omitting it always means [`LEGACY_MAX_READS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ReadAnnotationOptions {
     /// The settings; `mapq` is the MAPQ a read needs to be counted.
@@ -134,14 +135,15 @@ pub struct MapqSums {
     pub ref_sum_sq: u64,
     /// The sum of the squared MAPQs of those with an alternate allele the genotype calls (any
     /// alternate allele, for a genotype that is not a variant), as ReblockGVCF's `AS_RAW_MQ`
-    /// keeps only the called alleles. Reads with an uncalled or other allele, and reads whose
-    /// allele cannot be read, are in neither allele's sum.
+    /// keeps only the called alleles. Reads with an uncalled allele, and reads with no allele
+    /// (aligned at neither anchor, or matching no candidate or several), are in neither allele's
+    /// sum. A read's allele is read by matching it against every allele's haplotype (see
+    /// [`crate::haplotype_alleles`]).
     pub alt_sum_sq: u64,
-    /// False if the alleles the sums are of cannot be read from a read: the record, or the
-    /// alternate alleles its genotype calls, has no SNP or pure insertion or deletion allele, or
-    /// the anchors its alleles are read between do not take in every alternate allele's change
-    /// (e.g. `CAAAAGT>CAAAGT,CAAAA` called `0/1`, whose GT deletion lies past the anchors of the
-    /// A deletion). The allele sums are then 0 and mean nothing.
+    /// False if the alleles the sums are of cannot be read from a read: the record's window (its
+    /// REF span and every ALT's roll interval; see [`crate::haplotype_alleles`]) is longer than
+    /// [`crate::haplotype_alleles::MAX_WINDOW`] reference bases, e.g. for a long repeat or REF.
+    /// The allele sums are then 0 and mean nothing.
     pub alleles_read: bool,
 }
 

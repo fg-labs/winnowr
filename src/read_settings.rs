@@ -10,12 +10,14 @@ use std::fmt;
 
 use anyhow::{Result, bail};
 
-/// The base quality a SNP base needs for its read to be counted at an allele (by default), as
+/// The base quality a SNP base needs for its read to be counted at an allele in the pileup, and
+/// below which a base matches any allele's in the read annotations (by default), as
 /// HaplotypeCaller's default minimum base quality.
 pub const MIN_BASE_QUALITY: u8 = 10;
 
-/// Reference bases an indel read must align on outside each end of the repeat tract (by
-/// default): `winnowr strlen`'s.
+/// Reference bases an indel read must align on outside each end of the repeat tract in the pileup;
+/// in the read annotations, how far outside each end of the allele window the anchors are,
+/// between which a read is compared with each allele (by default): `winnowr strlen`'s.
 pub const FLANK: u64 = crate::strlen::FLANK;
 
 /// The values of a settings text.
@@ -23,16 +25,20 @@ pub const FLANK: u64 = crate::strlen::FLANK;
 pub struct ReadSettings {
     /// `mapqN`: what it means is the caller's.
     pub mapq: u8,
-    /// `bqN`: the base quality a SNP base needs for its read to be counted at an allele.
+    /// `bqN`: the base quality a SNP base needs for its read to be counted at an allele (in the
+    /// read annotations, below which a base matches any allele's).
     pub min_base_quality: u8,
-    /// `flankN`: the aligned bases an indel read needs outside each end of the repeat tract.
+    /// `flankN`: the aligned bases an indel read needs outside each end of the repeat tract (in
+    /// the read annotations, how far outside each end of the allele window the anchors are,
+    /// between which a read is compared with each allele).
     pub flank: u64,
 }
 
 impl ReadSettings {
-    /// What decides how a read's allele is read: the base quality and the flank (the MAPQ only
-    /// decides whether a read is counted, or its bin). Two settings with the same key read every
-    /// read's allele alike.
+    /// The settings that alleles are read with: the base quality and the flank (the MAPQ only
+    /// decides whether a read is counted, or its bin). Consumers whose settings have the same key
+    /// can share one pass over the reads; the pileup and the read annotations still classify a
+    /// read's allele each in their own way.
     #[must_use]
     pub fn alleles_key(&self) -> (u8, u64) {
         (self.min_base_quality, self.flank)

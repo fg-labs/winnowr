@@ -301,9 +301,9 @@ pub(crate) struct ExtractArgs {
     /// Which reads of --alignments are counted at a call, as comma-separated settings over the
     /// defaults, each at most once: mapqN (only reads with MAPQ >= N: HaplotypeCaller's minimum,
     /// 20, or 1 in DRAGEN mode; not the high bin, as in `pileup --settings`), flankN (reads within
-    /// N bases of the call's REF, and the aligned flank bases an indel read needs on each side of
-    /// the repeat tract to be counted at an allele), bqN (the minimum base quality of a SNP base
-    /// counted at an allele) and maxreadsN (the most reads counted at a call, from 1; not the
+    /// N bases of the call's REF, and the anchors, N bases outside each end of the record's
+    /// allele window, between which a read is compared with each allele), bqN (bases below this
+    /// quality match any allele's) and maxreadsN (the most reads counted at a call, from 1; not the
     /// pileup's or repeat lengths' 600). The table records them as part of its feature source (a
     /// maxreadsN only when it is not 600, which an omitted one always means): a model scores only
     /// calls measured as its training tables were [default: mapq20,bq10,flank5,maxreads600]
