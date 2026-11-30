@@ -113,10 +113,31 @@ Options:
           models that do not need them score, the two sharing -t threads (score runs within -t
           threads in all, apart from htslib's I/O thread per file, so set -t to the number of cores
           it may use). With -t 1, or when every model needs the evidence, the reads are measured
-          first, then the models score
+          first, then the models score. To keep what it measures as tables, see --strlen-out and
+          --pileup-out
 
       --reference <REFERENCE>
           The indexed, uncompressed reference FASTA, for --alignments (also used to decode CRAM)
+
+      --strlen-out <PATH>
+          Also write the repeat-length evidence measured from --alignments as a strlen table (`.gz`
+          or `.bgz`, in any case, is BGZF-compressed), for `extract --strlen` or `score --strlen`
+          (of models that do not need --alignments): the table `winnowr strlen --regions <the
+          models' contigs> --reads <the models' read settings>` writes, with the same alignment
+          provenance. Written once the reads are measured, before the models that need it score; as
+          in `strlen`, a change to the reads' alignment provenance or raw @PG/@SQ records since
+          `score` read their header is then an error (unless --alignment-tags none). An error unless
+          a model uses repeat-length features
+
+      --pileup-out <PATH>
+          Also write the allele read counts measured from --alignments as a pileup table (`.gz` or
+          `.bgz`, in any case, is BGZF-compressed), for `extract --pileup` or `score --pileup` (of
+          models that do not need --alignments): the table `winnowr pileup --regions <the models'
+          contigs> --settings <the models' settings>` writes, with the same alignment provenance.
+          Written once the reads are counted, before the models that need it score; as in `pileup`,
+          a change to the reads' alignment provenance or raw @PG/@SQ records since `score` read
+          their header is then an error (unless --alignment-tags none). An error unless a model uses
+          pileup features
 
       --alignment-tags <KEY=VALUE|KEY!|none>...
           How the reads were aligned, as KEY=VALUE tags (e.g. alt-project=primary; KEY= for a flag

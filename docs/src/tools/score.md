@@ -44,6 +44,12 @@ need them score, within `-t` threads; `-t 1` measures the reads, then scores. wi
 earlier ran `score --alignments` on up to twice `-t` threads: if you passed `-t N/2` to stay
 within N cores, pass `-t N` now. See [Performance tuning](../user-guide/performance.md#threads).
 
+With `--alignments`, `--strlen-out` and `--pileup-out` also write the evidence measured as the
+tables `winnowr strlen` and `winnowr pileup` write over the models' contigs with the models'
+settings, for `extract`, or `score --strlen`/`--pileup` of models that do not need `--alignments`,
+later. Each is an error unless a model uses that evidence. See [Keeping the evidence measured from the
+reads](../user-guide/scoring.md#keeping-the-evidence-measured-from-the-reads).
+
 ## Usage
 
 ```console
@@ -55,6 +61,11 @@ winnowr score --vcf sample.vcf.gz --gvcf sample.g.vcf.gz --models snp.winnowr.js
 winnowr score --vcf sample.vcf.gz --gvcf sample.g.vcf.gz --models snp.winnowr.json indel.winnowr.json \
   --regions segdups=segdups.bed.gz notinalldifficultregions=GRCh38_notinalldifficultregions.bed.gz \
   --alignments sample.cram --reference ref.fa --mode veto -o sample.winnowr.vcf.gz
+# Measuring the reads while scoring, keeping the strlen and pileup tables
+winnowr score --vcf sample.vcf.gz --gvcf sample.g.vcf.gz --models snp.winnowr.json indel.winnowr.json \
+  --regions segdups=segdups.bed.gz notinalldifficultregions=GRCh38_notinalldifficultregions.bed.gz \
+  --alignments sample.cram --reference ref.fa \
+  --strlen-out sample.strlen.tsv.gz --pileup-out sample.pileup.tsv.gz -o sample.winnowr.vcf.gz
 # Models trained with extract --feature-source vcf: no gVCF
 winnowr score --vcf sample.vcf.gz --models snp.winnowr.json indel.winnowr.json \
   --regions segdups=segdups.bed.gz notinalldifficultregions=GRCh38_notinalldifficultregions.bed.gz \

@@ -51,4 +51,6 @@ The model gets the counts and fractions of them (`pu_*`, e.g. `pu_ref_frac`, the
 share of the reference and alternate reads at any MAPQ), and records the settings. Such a model
 needs pileup evidence measured with those settings: `score` stops with an error without `--pileup`
 tables or `--alignments`, and `score`, `evaluate` and `stratify` stop with an error when the
-settings differ. Models trained without `--pileup-features` neither need nor read it.
+settings differ. Models trained without `--pileup-features` neither need nor read it. With
+`--alignments`, `score --pileup-out` keeps the counts it measured as the table `winnowr pileup` would
+write (see [Scoring](scoring.md#keeping-the-evidence-measured-from-the-reads)).

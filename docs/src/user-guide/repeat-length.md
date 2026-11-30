@@ -75,4 +75,6 @@ below 0.5 (see [Scoring](scoring.md#how-score-acts-on-indel-calls)).
 
 A model with repeat-length features needs the sample's evidence: `score --strlen` with tables
 measured with the model's read settings, or `score --alignments sample.cram --reference ref.fa`,
-which measures the reads itself, over the models' contigs, with the models' settings.
+which measures the reads itself, over the models' contigs, with the models' settings. Add
+`--strlen-out sample.strlen.tsv.gz` to keep what it measured as the table `winnowr strlen` would
+write (see [Scoring](scoring.md#keeping-the-evidence-measured-from-the-reads)).

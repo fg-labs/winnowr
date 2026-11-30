@@ -581,12 +581,28 @@ fn write_bam_on_contig(
     reads: &[TestRead<'_>],
     header_lines: &[&str],
 ) -> PathBuf {
+    let reads: Vec<(usize, &TestRead<'_>)> = reads.iter().map(|read| (0, read)).collect();
+    write_bam_on_contigs(dir, name, &[(contig, length)], &reads, header_lines)
+}
+
+/// Writes a coordinate-sorted, indexed BAM to `dir/name` whose header declares `contigs` (name and
+/// length, in order) and then `header_lines` (e.g. `@PG` lines, tab-separated), with each read on
+/// the contig of its index in `contigs`.
+pub fn write_bam_on_contigs(
+    dir: &Path,
+    name: &str,
+    contigs: &[(&str, u64)],
+    reads: &[(usize, &TestRead<'_>)],
+    header_lines: &[&str],
+) -> PathBuf {
     use rust_htslib::bam::{self, header::HeaderRecord, record::CigarString};
     let path = dir.join(name);
     let mut header = bam::Header::new();
-    let mut sq = HeaderRecord::new(b"SQ");
-    sq.push_tag(b"SN", contig).push_tag(b"LN", length);
-    header.push_record(&sq);
+    for &(contig, length) in contigs {
+        let mut sq = HeaderRecord::new(b"SQ");
+        sq.push_tag(b"SN", contig).push_tag(b"LN", length);
+        header.push_record(&sq);
+    }
     for line in header_lines {
         let mut fields = line.split('\t');
         let kind = fields.next().unwrap().trim_start_matches('@');
@@ -598,9 +614,9 @@ fn write_bam_on_contig(
         header.push_record(&record);
     }
     let mut writer = bam::Writer::from_path(&path, &header, bam::Format::Bam).unwrap();
-    let mut sorted: Vec<&TestRead<'_>> = reads.iter().collect();
-    sorted.sort_by_key(|read| read.pos);
-    for read in sorted {
+    let mut sorted: Vec<(usize, &TestRead<'_>)> = reads.to_vec();
+    sorted.sort_by_key(|(tid, read)| (*tid, read.pos));
+    for (tid, read) in sorted {
         let cigar = CigarString::try_from(read.cigar).unwrap();
         let query_len = cigar
             .iter()
@@ -619,7 +635,7 @@ fn write_bam_on_contig(
         };
         let mut record = bam::Record::new();
         record.set(read.name.as_bytes(), Some(&cigar), &bases, &quals);
-        record.set_tid(0);
+        record.set_tid(i32::try_from(tid).unwrap());
         record.set_pos(read.pos);
         record.set_mapq(read.mapq);
         record.set_flags(read.flag);

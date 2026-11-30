@@ -413,7 +413,7 @@ impl<'a> ReadInputs<'a> {
     }
 
     /// Whether the caller or shared scoring has stopped the pass.
-    fn stopped(&self) -> bool {
+    pub(crate) fn stopped(&self) -> bool {
         [self.stop, self.scoring_stop]
             .into_iter()
             .flatten()

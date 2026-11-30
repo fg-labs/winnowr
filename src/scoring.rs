@@ -738,17 +738,28 @@ fn write_shard(
 }
 
 /// A private directory beside `output_index` (in its directory, so on its file system) to build
-/// the index in (see [`build_index`]), removed when dropped. It is the owner's alone (mode
-/// `0700`), whatever the umask, so no one else can add an entry at the private index path.
+/// the index in (see [`build_index`]), removed when dropped (see [`private_staging`]).
 ///
 /// # Errors
 ///
 /// Returns an error if the directory cannot be created.
 fn index_staging(output_index: &Path) -> Result<tempfile::TempDir> {
-    let dir = output_index.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    private_staging(output_index, ".winnowr-index-")
+}
+
+/// A private directory beside `output` (in its directory, so on its file system), named with
+/// `prefix`, to write `output` in before renaming it into place, removed when dropped. It is the
+/// owner's alone (mode `0700`), whatever the umask, so no one else can add an entry at a path in
+/// it.
+///
+/// # Errors
+///
+/// Returns an error if the directory cannot be created.
+pub fn private_staging(output: &Path, prefix: &str) -> Result<tempfile::TempDir> {
+    let dir = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let context = || format!("failed to create a temporary directory in {}", dir.display());
     let mut builder = tempfile::Builder::new();
-    builder.prefix(".winnowr-index-");
+    builder.prefix(prefix);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1091,6 +1102,32 @@ where
                 "the output {} would create a bundled {what} candidate; write to another path",
                 output.display()
             );
+        }
+    }
+    Ok(())
+}
+
+/// Checks that no two of `outputs` (each named by its option) are the same file, whether or not
+/// they exist yet (through symbolic links and the filesystem's case rules too), so that one output
+/// cannot overwrite another.
+///
+/// # Errors
+///
+/// Returns an error naming the first two outputs that are the same file.
+pub fn check_outputs_distinct(outputs: &[(&str, &Path)]) -> Result<()> {
+    for (i, &(what, output)) in outputs.iter().enumerate() {
+        let destination = future_destination(output);
+        for &(other_what, other) in &outputs[i + 1..] {
+            let same = match (destination.as_deref(), future_destination(other)) {
+                (Some(destination), Some(other)) => same_future_destination(destination, &other)?,
+                _ => output == other,
+            };
+            if same {
+                bail!(
+                    "{what} and {other_what} are the same file ({}); write them to different paths",
+                    output.display()
+                );
+            }
         }
     }
     Ok(())
@@ -1481,6 +1518,39 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    /// Outputs are told apart whether or not they exist: the same path, a symbolic link to
+    /// another output (existing or not yet written) and, on a case-insensitive filesystem, a
+    /// name differing only in case are the same file; distinct names are not.
+    #[test]
+    fn outputs_that_are_the_same_file_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vcf, table) = (dir.path().join("out.vcf.gz"), dir.path().join("table.tsv"));
+        let distinct = [("--output", vcf.as_path()), ("--strlen-out", table.as_path())];
+        check_outputs_distinct(&distinct).unwrap();
+        let same = [("--strlen-out", table.as_path()), ("--pileup-out", table.as_path())];
+        let error = check_outputs_distinct(&same).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            format!(
+                "--strlen-out and --pileup-out are the same file ({}); write them to different \
+                 paths",
+                table.display()
+            )
+        );
+        // A link to an output not yet written, then to one that exists.
+        let link = dir.path().join("link.tsv");
+        std::os::unix::fs::symlink("table.tsv", &link).unwrap();
+        let linked = [("--strlen-out", table.as_path()), ("--pileup-out", link.as_path())];
+        assert!(check_outputs_distinct(&linked).is_err());
+        std::fs::write(&table, "").unwrap();
+        assert!(check_outputs_distinct(&linked).is_err());
+        // Names differing only in case are one file only where the filesystem folds case.
+        let upper = dir.path().join("TABLE.tsv");
+        let folds = upper.exists();
+        let cased = [("--strlen-out", table.as_path()), ("--pileup-out", upper.as_path())];
+        assert_eq!(check_outputs_distinct(&cased).is_err(), folds);
+    }
 
     const THREADS: NonZeroUsize = NonZeroUsize::new(2).expect("2 is non-zero");
 

@@ -519,45 +519,200 @@ fn resolve_table_alignment(
 /// line with the reads' provenance when known, the header line, and the lines. Returns the
 /// number of lines written.
 ///
+/// The table is written in a private directory beside `path` (see
+/// [`crate::scoring::private_staging`]) and renamed to `path` once complete, keeping the group
+/// and mode of a file it replaces. So a table that fails leaves `path` as it was, and the file opened is
+/// always one this call created: a `path` that comes to name another file (e.g. an input,
+/// through a symbolic link retargeted after it was checked) is replaced, never opened, let alone
+/// truncated. A symbolic link at `path` is replaced by the table, not written through. A `path`
+/// that exists but is not writable is not replaced. A `path` that names standard output or error
+/// (e.g. `/dev/stdout`), whatever it was redirected to, is written to through that descriptor, and
+/// one that names a pipe or device is written to in place, uncompressed only. Another descriptor
+/// of a regular file (e.g. `/dev/fd/3`) is refused.
+///
 /// # Errors
 ///
-/// Returns an error if the file cannot be written.
+/// Returns an error if `path` is not writable, or the table cannot be written or renamed to it.
 pub fn write_table<E: Evidence>(
     path: &Path,
     options: E,
     alignment: Option<&AlignmentProvenance>,
     lines: impl IntoIterator<Item = String>,
 ) -> Result<usize> {
-    use std::io::Write as _;
     let compressed = crate::common::is_bgzf_path(path);
-    let mut out: Box<dyn std::io::Write> = if compressed {
-        Box::new(
-            rust_htslib::bgzf::Writer::from_path(path)
-                .with_context(|| format!("failed to create {}", path.display()))?,
-        )
+    let failed = || format!("failed to create {}", path.display());
+    if let Some(descriptor) = standard_stream(path) {
+        let file = std::fs::File::from(descriptor.with_context(failed)?);
+        return write_table_lines(
+            Box::new(std::io::BufWriter::new(file)),
+            path,
+            options,
+            alignment,
+            lines,
+        );
+    }
+    check_destination(path)?;
+    match std::fs::metadata(path) {
+        Ok(existing) if !existing.is_file() && !existing.is_dir() => {
+            return write_table_to_stream(path, compressed, options, alignment, lines);
+        }
+        // A file that cannot be written is left alone, as opening it would be refused.
+        Ok(existing) if existing.is_file() => {
+            rustix::fs::access(path, rustix::fs::Access::WRITE_OK).with_context(failed)?;
+        }
+        _ => {}
+    }
+    let staging = crate::scoring::private_staging(path, ".winnowr-table-").with_context(failed)?;
+    let private = staging.path().join(path.file_name().with_context(failed)?);
+    let out: Box<dyn std::io::Write> = if compressed {
+        Box::new(rust_htslib::bgzf::Writer::from_path(&private).with_context(failed)?)
     } else {
-        Box::new(std::io::BufWriter::new(
-            std::fs::File::create(path)
-                .with_context(|| format!("failed to create {}", path.display()))?,
-        ))
+        Box::new(std::io::BufWriter::new(std::fs::File::create(&private).with_context(failed)?))
     };
-    writeln!(out, "{}{options}", E::SETTINGS_PREFIX)?;
-    if let Some(alignment) = alignment {
-        writeln!(out, "{LINE_PREFIX}{}", alignment.to_json())?;
-    }
-    writeln!(out, "{}", E::COLUMNS.join("\t"))?;
-    let mut n = 0;
-    for line in lines {
-        writeln!(out, "{line}")?;
-        n += 1;
-    }
-    out.flush().with_context(|| format!("failed to write {}", path.display()))?;
+    let n = write_table_lines(out, path, options, alignment, lines)?;
     // The BGZF writer closes the file when dropped and cannot report a failure, so check that
     // the end-of-file block was written.
-    drop(out);
-    if compressed && crate::io::lacks_bgzf_eof(path)? {
+    if compressed && crate::io::lacks_bgzf_eof(&private)? {
         bail!("failed to finish writing {}", path.display());
     }
+    // A rerun keeps the group and mode of the table it replaces, as a write in place would (the
+    // group first, as changing it may clear mode bits).
+    if let Ok(existing) = std::fs::symlink_metadata(path)
+        && existing.is_file()
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        std::os::unix::fs::chown(&private, None, Some(existing.gid())).with_context(failed)?;
+        std::fs::set_permissions(&private, existing.permissions()).with_context(failed)?;
+    }
+    std::fs::rename(&private, path)
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(n)
+}
+
+/// Checks, creating nothing, that [`write_table`] would accept `path` as the destination of a
+/// table: a BGZF table only to a regular file or a path that does not exist yet (not a pipe or
+/// device), and no descriptor of a regular file but standard output or error. Run before the
+/// evidence is measured, so such a destination fails before the work, not after it.
+///
+/// # Errors
+///
+/// Returns an error if [`write_table`] would refuse `path`.
+pub fn check_destination(path: &Path) -> Result<()> {
+    if names_a_standard_stream(path) {
+        return Ok(());
+    }
+    match std::fs::metadata(path) {
+        Ok(existing)
+            if !existing.is_file() && !existing.is_dir() && crate::common::is_bgzf_path(path) =>
+        {
+            bail!("cannot write a BGZF table to {}, which is not a regular file", path.display());
+        }
+        // Staged beside the descriptor (e.g. in `/dev/fd`), the table could not be renamed to it.
+        Ok(existing) if existing.is_file() && names_a_descriptor(path) => bail!(
+            "cannot write a table to {}, a descriptor of a regular file; write to the file's path \
+             instead",
+            path.display()
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// The paths of standard output and of standard error.
+const STANDARD_STREAMS: [[&str; 3]; 2] = [
+    ["/dev/stdout", "/dev/fd/1", "/proc/self/fd/1"],
+    ["/dev/stderr", "/dev/fd/2", "/proc/self/fd/2"],
+];
+
+/// Whether `path` names standard output (0) or standard error (1) of [`STANDARD_STREAMS`],
+/// compared as paths, so `/dev/./stdout` or `//dev//stdout` is recognised too.
+fn standard_stream_index(path: &Path) -> Option<usize> {
+    STANDARD_STREAMS.iter().position(|names| names.iter().any(|name| path == Path::new(name)))
+}
+
+/// Whether `path` names standard output or error (see [`standard_stream`]).
+fn names_a_standard_stream(path: &Path) -> bool {
+    standard_stream_index(path).is_some()
+}
+
+/// A duplicate of the descriptor of standard output or error, if `path` names it (`/dev/stdout`,
+/// `/dev/fd/1` or `/proc/self/fd/1`, or the same for standard error), so a table is written where
+/// it was redirected, after what it already holds, whatever that is.
+fn standard_stream(path: &Path) -> Option<std::io::Result<std::os::fd::OwnedFd>> {
+    use std::io::Write as _;
+    use std::os::fd::AsFd as _;
+    let index = standard_stream_index(path)?;
+    if index == 0 {
+        let stdout = std::io::stdout();
+        // Anything printed before the table goes before it.
+        Some(stdout.lock().flush().and_then(|()| stdout.as_fd().try_clone_to_owned()))
+    } else {
+        Some(std::io::stderr().as_fd().try_clone_to_owned())
+    }
+}
+
+/// Whether `path` names an open file descriptor (`/dev/stdin`, `/dev/stdout`, `/dev/stderr`,
+/// `/dev/fd/N` or `/proc/PID/fd/N`), which may resolve to any file but is not in its directory: a
+/// table to it is written to the descriptor, not renamed into place.
+pub fn names_a_descriptor(path: &Path) -> bool {
+    let in_fd_directory = |dir: &Path| {
+        dir == Path::new("/dev/fd")
+            || (dir.file_name() == Some("fd".as_ref())
+                && dir.parent().and_then(Path::parent) == Some(Path::new("/proc")))
+    };
+    [Path::new("/dev/stdin"), Path::new("/dev/stdout"), Path::new("/dev/stderr")].contains(&path)
+        || path.parent().is_some_and(in_fd_directory)
+}
+
+/// Writes a table to `path`, an existing pipe or device (see [`write_table`]), in place. It is
+/// opened neither created nor truncated, and must still not be a regular file once open (it may
+/// have been replaced since it was checked).
+fn write_table_to_stream<E: Evidence>(
+    path: &Path,
+    compressed: bool,
+    options: E,
+    alignment: Option<&AlignmentProvenance>,
+    lines: impl IntoIterator<Item = String>,
+) -> Result<usize> {
+    // Checked by `check_destination` too, but the path may have come to name a device since.
+    if compressed {
+        bail!("cannot write a BGZF table to {}, which is not a regular file", path.display());
+    }
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    if file.metadata().with_context(|| format!("failed to open {}", path.display()))?.is_file() {
+        bail!(
+            "{} became a regular file while it was opened; write to another path",
+            path.display()
+        );
+    }
+    write_table_lines(Box::new(std::io::BufWriter::new(file)), path, options, alignment, lines)
+}
+
+/// Writes a table's lines to `out`, a file opened to write the table at `path` (see
+/// [`write_table`]), and flushes and closes it.
+fn write_table_lines<E: Evidence>(
+    mut out: Box<dyn std::io::Write>,
+    path: &Path,
+    options: E,
+    alignment: Option<&AlignmentProvenance>,
+    lines: impl IntoIterator<Item = String>,
+) -> Result<usize> {
+    use std::io::Write as _;
+    let failed = || format!("failed to write {}", path.display());
+    writeln!(out, "{}{options}", E::SETTINGS_PREFIX).with_context(failed)?;
+    if let Some(alignment) = alignment {
+        writeln!(out, "{LINE_PREFIX}{}", alignment.to_json()).with_context(failed)?;
+    }
+    writeln!(out, "{}", E::COLUMNS.join("\t")).with_context(failed)?;
+    let mut n = 0;
+    for line in lines {
+        writeln!(out, "{line}").with_context(failed)?;
+        n += 1;
+    }
+    out.flush().with_context(failed)?;
+    drop(out);
     Ok(n)
 }
 
@@ -565,6 +720,198 @@ pub fn write_table<E: Evidence>(
 mod tests {
     use super::*;
     use crate::pileup::PileupOptions;
+
+    /// The names in `dir`, sorted (to check that no staging directory is left behind).
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A table replaces a symbolic link at its path rather than writing through it, so the file
+    /// the link named (e.g. an input) is untouched; a rerun keeps the mode of the table it
+    /// replaces; and nothing else is left in the directory.
+    #[rstest::rstest]
+    fn a_table_is_renamed_into_place(#[values("t.tsv", "t.tsv.gz")] name: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (path, input) = (dir.path().join(name), dir.path().join("input.txt"));
+        std::fs::write(&input, "an input").unwrap();
+        std::os::unix::fs::symlink("input.txt", &path).unwrap();
+        let lines = || ["a line".to_string()];
+        assert_eq!(write_table(&path, PileupOptions::default(), None, lines()).unwrap(), 1);
+        assert_eq!(std::fs::read(&input).unwrap(), b"an input");
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        write_table(&path, PileupOptions::default(), None, lines()).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+        // (The group kept is the file's own here: a test cannot choose another it belongs to.)
+        assert_eq!(names_in(dir.path()), ["input.txt", name]);
+    }
+
+    /// A table that cannot be renamed into place (here, onto a directory) leaves the path as it
+    /// was and no staging directory behind.
+    #[test]
+    fn a_table_that_cannot_be_renamed_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.tsv");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("kept"), "kept").unwrap();
+        let lines = ["a line".to_string()];
+        let error = write_table(&path, PileupOptions::default(), None, lines).unwrap_err();
+        assert!(error.to_string().starts_with("failed to write"), "{error}");
+        assert_eq!(std::fs::read(path.join("kept")).unwrap(), b"kept");
+        assert_eq!(names_in(dir.path()), ["t.tsv"]);
+    }
+
+    /// A table to a device (e.g. `/dev/stdout`) is written in place, uncompressed only.
+    #[test]
+    fn a_table_is_written_to_a_device_in_place() {
+        let lines = || ["a line".to_string()];
+        let null = Path::new("/dev/null");
+        assert_eq!(write_table(null, PileupOptions::default(), None, lines()).unwrap(), 1);
+        let dir = tempfile::tempdir().unwrap();
+        let bgzf = dir.path().join("null.gz");
+        std::os::unix::fs::symlink(null, &bgzf).unwrap();
+        let error = write_table(&bgzf, PileupOptions::default(), None, lines()).unwrap_err();
+        assert!(error.to_string().starts_with("cannot write a BGZF table to"), "{error}");
+    }
+
+    /// A table that cannot be created leaves the file at its path as it was: only a file the
+    /// write created is removed when it fails.
+    #[test]
+    fn a_table_that_cannot_be_created_leaves_the_file_there() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // Run as root, the modes do not restrict access, so the file can always be created.
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["kept.tsv", "kept.tsv.gz"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "kept").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+            let lines = ["a line".to_string()];
+            let error = write_table(&path, PileupOptions::default(), None, lines).unwrap_err();
+            assert!(error.to_string().starts_with("failed to create"), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"kept");
+        }
+        assert_eq!(names_in(dir.path()), ["kept.tsv", "kept.tsv.gz"]);
+    }
+
+    /// A table to standard output (`/dev/stdout`) redirected to a regular file is written to
+    /// the descriptor, after what it already holds, not staged beside the link (in `/dev`).
+    #[test]
+    fn a_table_to_standard_output_redirected_to_a_file_is_written_to_it() {
+        const CHILD: &str = "WINNOWR_TEST_TABLE_TO_STANDARD_OUTPUT";
+        if std::env::var_os(CHILD).is_some() {
+            let lines = ["a line".to_string()];
+            write_table(Path::new("/dev/stdout"), PileupOptions::default(), None, lines).unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.tsv");
+        std::fs::write(&out, "before\n").unwrap();
+        let file = std::fs::OpenOptions::new().append(true).open(&out).unwrap();
+        let name =
+            "evidence::tests::a_table_to_standard_output_redirected_to_a_file_is_written_to_it";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads", "1"])
+            .env(CHILD, "1")
+            .stdout(file)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let text = std::fs::read_to_string(&out).unwrap();
+        // (The test harness writes its own lines to standard output too.)
+        let table = format!(
+            "{}{}\n{}\na line\n",
+            PileupOptions::SETTINGS_PREFIX,
+            PileupOptions::default(),
+            PileupOptions::COLUMNS.join("\t")
+        );
+        assert!(text.starts_with("before\n") && text.contains(&table), "{text}");
+    }
+
+    #[rstest::rstest]
+    #[case("/dev/stdout", true)]
+    #[case("/dev/stderr", true)]
+    #[case("/dev/fd/3", true)]
+    #[case("/proc/self/fd/1", true)]
+    #[case("/proc/123/fd/4", true)]
+    #[case("/dev/null", false)]
+    #[case("/proc/self/fdinfo/1", false)]
+    #[case("/tmp/fd/1", false)]
+    #[case("fd/1", false)]
+    fn descriptors_are_recognised(#[case] path: &str, #[case] expected: bool) {
+        assert_eq!(names_a_descriptor(Path::new(path)), expected, "{path}");
+    }
+
+    /// Standard output and error are recognised by path, however the path is spelled.
+    #[rstest::rstest]
+    #[case("/dev/stdout", true)]
+    #[case("/dev/./stdout", true)]
+    #[case("//dev//stderr", true)]
+    #[case("/dev/fd/./1", true)]
+    #[case("/proc/self/fd//2", true)]
+    #[case("/dev/fd/3", false)]
+    #[case("/dev/null", false)]
+    #[case("dev/stdout", false)]
+    fn standard_streams_are_recognised(#[case] path: &str, #[case] expected: bool) {
+        assert_eq!(standard_stream(Path::new(path)).is_some(), expected, "{path}");
+    }
+
+    /// A destination [`write_table`] would refuse is refused by [`check_destination`] before
+    /// anything is measured: a BGZF table to a device, or a descriptor of a regular file other
+    /// than standard output or error.
+    #[test]
+    fn destinations_the_writer_refuses_are_refused_up_front() {
+        use std::os::fd::AsRawFd as _;
+        let dir = tempfile::tempdir().unwrap();
+        let null_gz = dir.path().join("null.gz");
+        std::os::unix::fs::symlink("/dev/null", &null_gz).unwrap();
+        let error = check_destination(&null_gz).unwrap_err().to_string();
+        assert!(error.contains("cannot write a BGZF table"), "{error}");
+        let out = dir.path().join("out.tsv");
+        std::fs::write(&out, "kept").unwrap();
+        let file = std::fs::OpenOptions::new().append(true).open(&out).unwrap();
+        let descriptor = std::path::PathBuf::from(format!("/dev/fd/{}", file.as_raw_fd()));
+        let error = check_destination(&descriptor).unwrap_err().to_string();
+        assert!(error.contains("a descriptor of a regular file"), "{error}");
+        // What the writer accepts is accepted.
+        let null_tsv = dir.path().join("null.tsv");
+        std::os::unix::fs::symlink("/dev/null", &null_tsv).unwrap();
+        for path in [
+            null_tsv.as_path(),
+            out.as_path(),
+            &dir.path().join("new.tsv.gz"),
+            Path::new("/dev/null"),
+            Path::new("/dev/stdout"),
+            Path::new("/dev/stderr"),
+        ] {
+            check_destination(path).unwrap();
+        }
+        assert_eq!(std::fs::read(&out).unwrap(), b"kept");
+    }
+
+    /// A table to a descriptor of a regular file other than standard output or error (whose
+    /// offset cannot be shared without the descriptor itself) is refused, not staged beside it.
+    #[test]
+    fn a_table_to_a_descriptor_of_a_regular_file_is_refused() {
+        use std::os::fd::AsRawFd as _;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.tsv");
+        std::fs::write(&out, "kept").unwrap();
+        let file = std::fs::OpenOptions::new().append(true).open(&out).unwrap();
+        let path = std::path::PathBuf::from(format!("/dev/fd/{}", file.as_raw_fd()));
+        let lines = ["a line".to_string()];
+        let error = write_table(&path, PileupOptions::default(), None, lines).unwrap_err();
+        assert!(error.to_string().contains("a descriptor of a regular file"), "{error}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"kept");
+    }
 
     #[test]
     fn malformed_settings_fail_before_reading_the_next_line() {
