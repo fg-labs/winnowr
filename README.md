@@ -173,7 +173,8 @@ winnowr subset --table HG002.parquet --happy HG002.happy.vcf.gz --contigs chr1 c
 
 winnowr reads single-sample VCFs from GATK HaplotypeCaller. Six of its features come from
 annotations that only HaplotypeCaller's gVCF mode writes: by default from the VCF's raw annotations
-or the gVCF it was genotyped from (`--gvcf`), or, for a standard VCF without its gVCF, derived
+or the gVCF it was genotyped from (`--gvcf`, as HaplotypeCaller wrote it or reblocked), or, for a
+standard VCF without its gVCF, derived
 from the VCF and the reads (`extract --alignments`) or from the VCF alone
 (`extract --feature-source vcf`). [Feature sources](https://winnowr.readthedocs.io/en/latest/user-guide/feature-sources.html)
 lists the fields each needs.

@@ -7,9 +7,12 @@ first. It also needs, for the sample:
   FORMAT tag of its records declared in its header (`extract` and `score` stop with an error naming
   the record otherwise),
 - the gVCF it was genotyped from, indexed, when the VCF lacks the raw annotations (RAW_MQandDP,
-  QUALapprox, VarDP, AS_RAW_MQ); not for models trained on features from the VCF and the reads
-  (`extract --alignments`, which need the sample's BAM or CRAM instead) or from the VCF alone
-  (`extract --feature-source vcf`): see [Feature sources](../user-guide/feature-sources.md),
+  QUALapprox, VarDP, AS_RAW_MQ): HaplotypeCaller's own gVCF, with no ReblockGVCF run, or the
+  reblocked one (see
+  [HaplotypeCaller's un-reblocked gVCF](../user-guide/feature-sources.md#haplotypecallers-un-reblocked-gvcf));
+  not for models trained on features from the VCF and the reads (`extract --alignments`, which
+  need the sample's BAM or CRAM instead) or from the VCF alone (`extract --feature-source vcf`):
+  see [Feature sources](../user-guide/feature-sources.md),
 - the region BEDs the models were trained with, under the same names, and, for indel genotype
   models or `--abstain-actions`, GIAB's GRCh38 `notinalldifficultregions` BED from the
   [genome stratifications](https://github.com/usnistgov/giab-stratifications) (without it, `score`

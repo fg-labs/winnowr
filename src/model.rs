@@ -20,7 +20,7 @@ use winnowr_xgboost::{Booster, DMatrix, SharedPredictor};
 
 use crate::alignment_provenance::AlignmentProvenance;
 use crate::common::{Task, VariantType};
-use crate::feature_source::FeatureSource;
+use crate::feature_source::{FeatureSource, GvcfAnnotations};
 use crate::labels::{Label, PromoteLabel, UnfixableFlips};
 use crate::pileup::PileupOptions;
 use crate::pileup_features::PILEUP_FEATURES;
@@ -207,6 +207,12 @@ pub struct ModelInfo {
     /// the gVCF source.
     #[serde(default, skip_serializing_if = "FeatureSource::is_default")]
     pub feature_source: FeatureSource,
+    /// Whether the gVCF source's QUALapprox, VarDP and per-allele AS_RAW_MQ of the training tables
+    /// were read, computed from HaplotypeCaller's un-reblocked gVCF, or mixed (see
+    /// [`GvcfAnnotations`]); `evaluate`, `stratify` and `score` warn about a table that differs.
+    /// Not written when read, so that such models are as before.
+    #[serde(default, skip_serializing_if = "GvcfAnnotations::is_default")]
+    pub gvcf_annotations: GvcfAnnotations,
     /// How the training tables' reads were aligned (see [`crate::alignment_provenance`]), which
     /// `score` compares with the reads it scores. `None` when unknown, not written then, so that
     /// such models are as before.
@@ -1169,6 +1175,7 @@ mod tests {
             strlen_settings: None,
             pileup_settings: None,
             feature_source: FeatureSource::Gvcf,
+            gvcf_annotations: GvcfAnnotations::Read,
             alignment: None,
             region_digests: BTreeMap::new(),
             policy_region_digests: BTreeMap::new(),
@@ -1432,6 +1439,25 @@ mod tests {
         let unknown = text.replace(r#""feature_source":"vcf""#, r#""feature_source":"bam""#);
         let error = format!("{:#}", WinnowrModel::from_json(&unknown, THREADS).unwrap_err());
         assert!(error.contains("unknown feature source 'bam'"), "{error}");
+    }
+
+    /// Read gVCF annotations are not written, so that such models are as before; computed or
+    /// mixed ones round trip.
+    #[test]
+    fn models_record_their_gvcf_annotations_unless_read() {
+        let features = ["a", "b"];
+        let read = WinnowrModel { booster: booster(&features, 3), info: genotype_info(&features) };
+        assert!(!read.to_json().unwrap().contains("gvcf_annotations"));
+        for (annotations, text) in
+            [(GvcfAnnotations::Computed, "computed"), (GvcfAnnotations::Mixed, "mixed")]
+        {
+            let mut info = genotype_info(&features);
+            info.gvcf_annotations = annotations;
+            let model = WinnowrModel { booster: booster(&features, 3), info };
+            let json = model.to_json().unwrap();
+            assert!(json.contains(&format!(r#""gvcf_annotations":"{text}""#)), "{json}");
+            assert_eq!(WinnowrModel::from_json(&json, THREADS).unwrap().info, model.info);
+        }
     }
 
     /// A model without region digests is written as before they were recorded; with them (of

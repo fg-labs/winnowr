@@ -14,13 +14,27 @@ use anyhow::bail;
 use crate::common::VariantType;
 
 /// The spanning-deletion allele.
-const SPANNING_DELETION: &[u8] = b"*";
+pub const SPANNING_DELETION: &[u8] = b"*";
+
+/// True for a symbolic allele (e.g. `<NON_REF>` or `<DEL>`).
+#[must_use]
+pub fn is_symbolic(allele: &[u8]) -> bool {
+    allele.first() == Some(&b'<')
+}
+
+/// True for an ALT allele GATK calls concrete (`GATKVariantContextUtils.isConcreteAlt`): neither
+/// symbolic (e.g. `<NON_REF>`) nor the spanning deletion `*`. Unlike
+/// [`crate::gvcf::is_concrete_alt`], which counts `*`.
+#[must_use]
+pub fn is_gatk_concrete_alt(allele: &[u8]) -> bool {
+    !is_symbolic(allele) && allele != SPANNING_DELETION
+}
 
 /// True for an allele that is not a sequence of bases (other than `*`): a symbolic allele (e.g.
 /// `<DEL>`), a breakend (e.g. `G[chr2:10[`, or the single breakends `.G` and `G.`), or a missing
 /// ALT (`.`).
 fn is_non_sequence(allele: &[u8]) -> bool {
-    allele.first() == Some(&b'<')
+    is_symbolic(allele)
         || allele.iter().any(|&b| b == b'[' || b == b']')
         || allele.first() == Some(&b'.')
         || allele.last() == Some(&b'.')
@@ -322,6 +336,56 @@ pub fn trim_alleles<'a>(reference: &'a [u8], alt: &'a [u8]) -> (usize, &'a [u8],
     (prefix, &reference[prefix..], &alt[prefix..])
 }
 
+/// A REF and ALT allele with their shared last bases removed (ignoring case, leaving at least one
+/// base in each), in upper case: the representation of a single ALT that GATK's trimming of a
+/// record of only that ALT gives, so that differently padded forms of one variant compare equal.
+///
+/// Unlike [`trim_alleles`], it keeps the leading base and the position (so that the pair is
+/// still a VCF REF and ALT), and folds case (so that pairs compare equal ignoring case).
+#[must_use]
+pub fn trimmed_pair(reference: &[u8], alt: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let (mut reference, mut alt) = (reference.to_ascii_uppercase(), alt.to_ascii_uppercase());
+    while reference.len() > 1 && alt.len() > 1 && reference.last() == alt.last() {
+        reference.pop();
+        alt.pop();
+    }
+    (reference, alt)
+}
+
+/// C(n, k), or `None` if it, or a product on the way to it, does not fit in `u64`.
+///
+/// The product runs over the smaller of `k` and `n − k`, so that the products on the way stay
+/// small (e.g. C(72, 70) of a ploidy-70 genotype is C(72, 2)).
+#[must_use]
+pub fn binomial(n: u64, k: u64) -> Option<u64> {
+    if k > n {
+        return Some(0);
+    }
+    let k = k.min(n - k);
+    (0..k).try_fold(1u64, |acc, i| acc.checked_mul(n - i).map(|product| product / (i + 1)))
+}
+
+/// The index in FORMAT/PL of the genotype of `alleles` (ascending allele indices), by the VCF
+/// specification's order, for any ploidy: Σₘ C(aₘ + m − 1, m) over m = 1..ploidy (`k(k+1)/2 + j`
+/// for a diploid `j/k`, the allele index for a haploid).
+#[must_use]
+pub fn genotype_index(alleles: &[u32]) -> Option<usize> {
+    (1u64..)
+        .zip(alleles)
+        .try_fold(0u64, |sum, (m, &allele)| {
+            sum.checked_add(binomial(u64::from(allele) + m - 1, m)?)
+        })
+        .and_then(|index| usize::try_from(index).ok())
+}
+
+/// The number of genotypes of `ploidy` alleles drawn from `n_alleles` (the length of a full
+/// FORMAT/PL): C(n + ploidy − 1, ploidy), or `None` if it does not fit.
+#[must_use]
+pub fn genotype_count(n_alleles: usize, ploidy: usize) -> Option<usize> {
+    let n = (n_alleles + ploidy).checked_sub(1)? as u64;
+    binomial(n, ploidy as u64).and_then(|count| usize::try_from(count).ok())
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -552,5 +616,61 @@ mod tests {
     ) {
         let got = trim_alleles(reference.as_bytes(), alt.as_bytes());
         assert_eq!(got, (offset, deleted.as_bytes(), inserted.as_bytes()));
+    }
+
+    /// The genotype index of any ploidy follows the VCF specification's order: for a diploid
+    /// `j/k` it is `k(k+1)/2 + j`, for a haploid the allele, and the triploids of three alleles
+    /// are numbered in order.
+    #[test]
+    fn genotype_indices_follow_the_vcf_order() {
+        for k in 0..6u32 {
+            for j in 0..=k {
+                assert_eq!(genotype_index(&[j, k]), Some((k * (k + 1) / 2 + j) as usize));
+            }
+            assert_eq!(genotype_index(&[k]), Some(k as usize));
+        }
+        let triploids = [
+            [0, 0, 0],
+            [0, 0, 1],
+            [0, 1, 1],
+            [1, 1, 1],
+            [0, 0, 2],
+            [0, 1, 2],
+            [1, 1, 2],
+            [0, 2, 2],
+            [1, 2, 2],
+            [2, 2, 2],
+        ];
+        for (index, alleles) in triploids.iter().enumerate() {
+            assert_eq!(genotype_index(alleles), Some(index));
+        }
+    }
+
+    /// Binomials stay exact for any ploidy whose genotype count fits, e.g. a ploidy-70 call of
+    /// three alleles (C(72, 70) = 2556), and are `None` only when they do not fit.
+    #[test]
+    fn binomials_of_high_ploidy_do_not_overflow() {
+        assert_eq!(binomial(72, 70), Some(2556));
+        assert_eq!(binomial(5, 7), Some(0));
+        assert_eq!(genotype_index(&[2; 70]), Some(2555));
+        assert_eq!(binomial(200, 100), None);
+        assert_eq!(genotype_index(&[u32::MAX; 40]), None);
+    }
+
+    #[rstest]
+    #[case::shared_suffix("ATT", "AT", ("AT", "A"))]
+    #[case::snp("A", "C", ("A", "C"))]
+    #[case::no_shared_suffix("ATT", "A", ("ATT", "A"))]
+    #[case::insertion("TA", "TAA", ("T", "TA"))]
+    fn pairs_are_trimmed_of_their_shared_suffix(
+        #[case] reference: &str,
+        #[case] alt: &str,
+        #[case] expected: (&str, &str),
+    ) {
+        let (reference, alt) = trimmed_pair(reference.as_bytes(), alt.as_bytes());
+        assert_eq!(
+            (reference.as_slice(), alt.as_slice()),
+            (expected.0.as_bytes(), expected.1.as_bytes())
+        );
     }
 }

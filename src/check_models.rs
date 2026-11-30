@@ -15,7 +15,7 @@ use crate::alignment_provenance::{
     resolve_reads,
 };
 use crate::common::{UNSCORED_CONTIGS_NAMED, bounded_list, counted};
-use crate::feature_source::FeatureSource;
+use crate::feature_source::{FeatureSource, GvcfAnnotations};
 use crate::io::same_input_path;
 use crate::model::{ModelFile, ModelInfo, ReferenceContigs, UnsupportedFormatVersion};
 use crate::model_evidence::ModelEvidence;
@@ -117,6 +117,11 @@ pub struct ModelDetails {
     pub training_samples: Vec<String>,
     /// The feature source (`gvcf`, `vcf`, or `alignments:` and its read settings).
     pub feature_source: String,
+    /// Whether the gVCF source's annotations of the training tables were read, computed from
+    /// HaplotypeCaller's un-reblocked gVCF, or mixed; not written when read, so that the report
+    /// of such models is as before.
+    #[serde(skip_serializing_if = "GvcfAnnotations::is_default")]
+    pub gvcf_annotations: GvcfAnnotations,
     /// The read settings of the alignments source.
     pub alignment_settings: Option<String>,
     /// The read settings the repeat-length evidence must be measured with (the legacy ones for a
@@ -206,6 +211,11 @@ pub struct SetSummary {
     pub region_names: Vec<String>,
     /// The shared feature source.
     pub feature_source: Option<String>,
+    /// The gVCF-source models' gVCF annotations, merged (`mixed` when they differ; see
+    /// [`GvcfAnnotations::merged`]); not written when read, so that the report of such models is
+    /// as before.
+    #[serde(skip_serializing_if = "GvcfAnnotations::is_default")]
+    pub gvcf_annotations: GvcfAnnotations,
     /// The shared alignment settings, for the alignments source.
     pub alignment_settings: Option<String>,
     /// The repeat-length settings the models need.
@@ -650,6 +660,7 @@ fn model_details(info: &ModelInfo) -> ModelDetails {
         region_names: info.region_names.clone(),
         training_samples: info.training_samples.clone(),
         feature_source: info.feature_source.to_string(),
+        gvcf_annotations: info.gvcf_annotations,
         alignment_settings: alignment_settings(info.feature_source),
         strlen_settings: info.strlen_options().map(|options| options.to_string()),
         pileup_settings: info.pileup_settings.map(|options| options.to_string()),
@@ -680,6 +691,12 @@ fn set_summary(set: &ModelSet<'_>, not_difficult: NotDifficultRegions) -> SetSum
         reference_contigs: merged_reference_contigs(set),
         region_names,
         feature_source: feature_source.map(|source| source.to_string()),
+        gvcf_annotations: GvcfAnnotations::merged(
+            infos
+                .iter()
+                .filter(|info| info.feature_source == FeatureSource::Gvcf)
+                .map(|info| info.gvcf_annotations),
+        ),
         alignment_settings: feature_source.and_then(alignment_settings),
         strlen_settings: settings::<StrlenOptions>(set),
         pileup_settings: settings::<PileupOptions>(set),
@@ -726,12 +743,18 @@ pub fn write_text<W: Write, E: Write>(report: &Report, mut out: W, mut problems:
                 } else {
                     details.region_names.join(",")
                 };
+                // The gVCF annotations are named only when not read, as before they were recorded.
+                let source = if details.gvcf_annotations.is_default() {
+                    details.feature_source.clone()
+                } else {
+                    format!("{} ({} annotations)", details.feature_source, details.gvcf_annotations)
+                };
                 format!(
                     "{}: {} {}, feature source {}, needs {}, regions {}",
                     model.path.display(),
                     details.task,
                     details.variant_type,
-                    details.feature_source,
+                    source,
                     if needs.is_empty() { "the VCF only".to_string() } else { needs.join(",") },
                     regions
                 )
@@ -839,6 +862,33 @@ mod tests {
         assert_eq!(json["schema_version"], 1);
         assert_eq!(json["models"][0]["readable"], true);
         assert_eq!(json["set"]["reference_contigs"]["chr1"], 1000);
+    }
+
+    /// The gVCF annotations are reported, and named in the text, only when not read; the set's
+    /// are mixed when the models' differ.
+    #[test]
+    fn computed_gvcf_annotations_are_reported() {
+        let dir = TempDir::new().unwrap();
+        let snp = save(&dir, "snp.winnowr.json", VariantType::Snp);
+        let read = check_models(&inputs(std::slice::from_ref(&snp)));
+        let json = serde_json::to_value(&read).unwrap();
+        assert!(
+            json["models"][0].get("gvcf_annotations").is_none()
+                && json["set"].get("gvcf_annotations").is_none()
+        );
+        let indel = dir.path().join("indel.winnowr.json");
+        let mut model = crate::testing::separable_model(Task::Genotype, VariantType::Indel);
+        model.info.gvcf_annotations = GvcfAnnotations::Computed;
+        model.save(&indel).unwrap();
+        let report = check_models(&inputs(&[snp, indel]));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["models"][1]["gvcf_annotations"], "computed");
+        assert_eq!(json["set"]["gvcf_annotations"], "mixed");
+        let (mut out, mut problems) = (Vec::new(), Vec::new());
+        write_text(&report, &mut out, &mut problems).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("feature source gvcf (computed annotations)"), "{text}");
+        assert!(text.contains("feature source gvcf, needs"), "{text}");
     }
 
     /// The booster is scanned past, never parsed: a model whose booster XGBoost cannot load is

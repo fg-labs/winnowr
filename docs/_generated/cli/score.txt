@@ -33,9 +33,10 @@ Options:
       --gvcf <GVCF>
           The indexed gVCF the VCF was genotyped from; needed only when the VCF lacks the raw
           annotations (RAW_MQandDP, QUALapprox, VarDP, AS_RAW_MQ) and the models were trained on
-          features from the gVCF (feature source gvcf). Models trained on features from the VCF
-          (`extract --feature-source vcf`), or from the VCF and the reads (`extract --alignments`),
-          ignore it
+          features from the gVCF (feature source gvcf). It may be HaplotypeCaller's own gVCF,
+          without QUALapprox and VarDP: they are then computed as ReblockGVCF -do-qual-approx would.
+          Models trained on features from the VCF (`extract --feature-source vcf`), or from the VCF
+          and the reads (`extract --alignments`), ignore it
 
       --dp-median <DP_MEDIAN>
           The depth that the depth feature (dp_norm) divides each call's RAW_MQandDP depth (INFO/DP

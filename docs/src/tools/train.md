@@ -20,6 +20,11 @@ provenance differs are an error, unless `--mixed-alignments`, which records only
 share; `score` then compares the model with the reads on those tags only. See
 [Alignment provenance](../user-guide/alignment-provenance.md).
 
+The model also records whether the training tables' gVCF annotations were computed from
+HaplotypeCaller's un-reblocked gVCF (`gvcf_annotations`): `computed` when every table's were,
+`mixed`, with a warning, when some tables' were read and others' computed. See
+[HaplotypeCaller's un-reblocked gVCF](../user-guide/feature-sources.md#haplotypecallers-un-reblocked-gvcf).
+
 ## Usage
 
 ```console

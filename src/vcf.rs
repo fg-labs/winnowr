@@ -472,15 +472,34 @@ impl FieldReader {
 
     /// The first sample's genotype, normalized; missing when the record has no GT.
     pub fn genotype(&mut self, record: &Record) -> Genotype {
-        // GT is decoded as integers, so it shares the integer buffer.
         let n_alleles = record.allele_count() as usize;
-        match record.genotypes_shared_buffer(&mut self.integers) {
-            Ok(genotypes) => Genotype::from_alleles(
-                genotypes.get(0).iter().map(|allele| allele.index()),
-                n_alleles,
-            ),
-            Err(_) => Genotype::MISSING,
+        match self.genotype_alleles(record) {
+            Ok(Some(alleles)) => Genotype::from_alleles(alleles, n_alleles),
+            Ok(None) | Err(_) => Genotype::MISSING,
         }
+    }
+
+    /// The first sample's FORMAT/GT allele indices as written, of any ploidy (`None` for a missing
+    /// allele), or `None` when the record has no GT. Unlike [`FieldReader::genotype`], nothing is
+    /// normalized: a haploid or polyploid genotype keeps its alleles.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if htslib cannot decode the GT the record has.
+    pub fn genotype_alleles(&mut self, record: &Record) -> Result<Option<Vec<Option<u32>>>> {
+        // GT is decoded as integers, so it shares the integer buffer.
+        let genotypes = match record.genotypes_shared_buffer(&mut self.integers) {
+            Ok(genotypes) => genotypes,
+            // htslib reports a FORMAT field the record does not have as an error.
+            Err(HtslibError::BcfMissingTag { .. }) => return Ok(None),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("failed to read FORMAT/GT at {}", position(record)));
+            }
+        };
+        let alleles: Vec<Option<u32>> =
+            genotypes.get(0).iter().map(|allele| allele.index()).collect();
+        Ok((!alleles.is_empty()).then_some(alleles))
     }
 
     /// The buffer for values of `tag_type`.

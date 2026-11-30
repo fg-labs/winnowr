@@ -23,7 +23,7 @@ use crate::evidence::EvidenceInput;
 use crate::evidence::read_tables;
 use crate::evidence::read_tables_with_tags;
 use crate::extraction::{TableInputs, TruthInputs, build_feature_table, check_table_inputs};
-use crate::feature_source::FeatureSource;
+use crate::feature_source::{FeatureSource, GvcfAnnotations};
 use crate::features::feature_names;
 use crate::labels::{HappyPassOnly, UnfixableFlips};
 use crate::model::{
@@ -277,7 +277,9 @@ pub(crate) struct ExtractArgs {
 
     /// The indexed gVCF the VCF was genotyped from. It supplies the raw annotations
     /// (RAW_MQandDP, QUALapprox, VarDP, AS_RAW_MQ) when the VCF lacks them, and is not read
-    /// otherwise. Not used with --alignments or --feature-source vcf.
+    /// otherwise. It may be HaplotypeCaller's own gVCF, without QUALapprox and VarDP: they are then
+    /// computed as ReblockGVCF -do-qual-approx would, and the table records it. Not used with
+    /// --alignments or --feature-source vcf.
     #[arg(long, conflicts_with = "alignments")]
     pub(crate) gvcf: Option<PathBuf>,
 
@@ -1009,9 +1011,10 @@ pub(crate) struct ScoreArgs {
 
     /// The indexed gVCF the VCF was genotyped from; needed only when the VCF lacks the raw
     /// annotations (RAW_MQandDP, QUALapprox, VarDP, AS_RAW_MQ) and the models were trained on
-    /// features from the gVCF (feature source gvcf). Models trained on features from the VCF
-    /// (`extract --feature-source vcf`), or from the VCF and the reads (`extract --alignments`),
-    /// ignore it.
+    /// features from the gVCF (feature source gvcf). It may be HaplotypeCaller's own gVCF, without
+    /// QUALapprox and VarDP: they are then computed as ReblockGVCF -do-qual-approx would. Models
+    /// trained on features from the VCF (`extract --feature-source vcf`), or from the VCF and the
+    /// reads (`extract --alignments`), ignore it.
     #[arg(long)]
     pub(crate) gvcf: Option<PathBuf>,
 
@@ -1671,6 +1674,9 @@ struct TrainingInfos {
     reference_contigs: Option<ReferenceContigs>,
     /// The feature source the tables share.
     feature_source: FeatureSource,
+    /// The tables' shared gVCF annotations, or mixed (see
+    /// [`GvcfAnnotations::of_training_tables`]).
+    gvcf_annotations: GvcfAnnotations,
 }
 
 /// Reads the training feature tables' metadata and checks that the tables can be trained on
@@ -1751,7 +1757,17 @@ fn read_training_infos(paths: &[PathBuf]) -> Result<TrainingInfos> {
     }
     let reference_contigs = merged_reference_contigs(&refs, &contigs)?;
     let regions = first.region_names.clone();
-    Ok(TrainingInfos { infos, regions, contigs, reference_contigs, feature_source })
+    let samples: Vec<(&str, GvcfAnnotations)> =
+        infos.iter().map(|info| (info.sample.as_str(), info.gvcf_annotations)).collect();
+    let gvcf_annotations = GvcfAnnotations::of_training_tables(&samples);
+    Ok(TrainingInfos {
+        infos,
+        regions,
+        contigs,
+        reference_contigs,
+        feature_source,
+        gvcf_annotations,
+    })
 }
 
 /// The digest of each `--policy-regions` BED, to record in the model.
@@ -1932,6 +1948,7 @@ fn read_training_table(
         ("reference contigs", info.reference_contigs != expected.reference_contigs),
         ("region names", info.region_names != expected.region_names),
         ("feature source", info.feature_source != expected.feature_source),
+        ("gVCF annotations", info.gvcf_annotations != expected.gvcf_annotations),
         ("repeat-length settings", info.strlen_settings != expected.strlen_settings),
         ("pileup settings", info.pileup_settings != expected.pileup_settings),
     ]
@@ -1976,8 +1993,14 @@ fn train(args: &TrainArgs, threads: NonZeroUsize) -> Result<()> {
             .chain(args.policy_regions.iter().map(|bed| ("policy region BED", bed.path.as_path())))
     };
     crate::scoring::check_output_not_input(&output, inputs())?;
-    let TrainingInfos { infos, regions, contigs, reference_contigs, feature_source } =
-        read_training_infos(&args.tables)?;
+    let TrainingInfos {
+        infos,
+        regions,
+        contigs,
+        reference_contigs,
+        feature_source,
+        gvcf_annotations,
+    } = read_training_infos(&args.tables)?;
     let provenances: Vec<(&str, Option<&AlignmentProvenance>)> =
         infos.iter().map(|info| (info.sample.as_str(), info.alignment.as_ref())).collect();
     let alignment = training_provenance(&provenances, args.mixed_alignments)?;
@@ -2047,6 +2070,7 @@ fn train(args: &TrainArgs, threads: NonZeroUsize) -> Result<()> {
         strlen_settings: strlen_options,
         pileup_settings: pileup_options,
         feature_source,
+        gvcf_annotations,
         alignment,
         region_digests,
         policy_region_digests,
@@ -2377,6 +2401,10 @@ fn check_labelled_table(
     for warning in table_alignment_warnings(table, info, models, paths) {
         log::warn!("{warning}");
     }
+    let subject = format!("feature table {}", table.display());
+    if let Some(warning) = gvcf_annotations_warning(&subject, info, models, paths) {
+        log::warn!("{warning}");
+    }
     let trained_on: Vec<String> = paths
         .iter()
         .zip(models)
@@ -2544,6 +2572,51 @@ fn table_alignment_warnings(
         },
     ));
     warnings
+}
+
+/// The one warning, if any, about calls (of `subject`, e.g. a feature table) whose gVCF
+/// annotations were obtained otherwise than the training tables' of some of `models` (see
+/// [`GvcfAnnotations`]): read from a reblocked gVCF for one, computed from HaplotypeCaller's raw
+/// gVCF for the other. `evaluate`, `stratify` and `score` emit it once per run. Both give
+/// ReblockGVCF's values but at the calls of [`GvcfAnnotations::DIFFERENCES`], so the models score
+/// the calls; retraining on tables whose annotations were obtained as the calls' were clears it.
+/// Models trained on both (mixed), and models of other feature sources, are not warned about.
+fn gvcf_annotations_warning(
+    subject: &str,
+    info: &FeatureTableInfo,
+    models: &[WinnowrModel],
+    paths: &[PathBuf],
+) -> Option<String> {
+    let differ: Vec<String> = paths
+        .iter()
+        .zip(models)
+        .filter(|(_, model)| {
+            let trained = model.info.gvcf_annotations;
+            model.info.feature_source == FeatureSource::Gvcf
+                && trained != GvcfAnnotations::Mixed
+                && trained != info.gvcf_annotations
+        })
+        .map(|(path, _)| path.display().to_string())
+        .collect();
+    if differ.is_empty() {
+        return None;
+    }
+    let (trained, these) = match info.gvcf_annotations {
+        GvcfAnnotations::Computed => {
+            ("read from a reblocked gVCF", "computed from HaplotypeCaller's raw gVCF")
+        }
+        GvcfAnnotations::Read | GvcfAnnotations::Mixed => (
+            "computed from HaplotypeCaller's raw gVCF",
+            "read from the records that carry them (e.g. a reblocked gVCF)",
+        ),
+    };
+    Some(format!(
+        "models {} were trained on gVCF annotations {trained}, but those of {subject} are {these}; \
+         the values match except at {}; retrain the models on tables whose annotations were \
+         obtained the same way to clear this warning",
+        differ.join(", "),
+        GvcfAnnotations::DIFFERENCES
+    ))
 }
 
 /// Checks that a feature table's features come from the source each model was trained on.
@@ -3472,6 +3545,10 @@ fn score_with<F: FnOnce()>(
     inputs.outputs = &outputs;
     let table = build_feature_table(&sample, &args.vcf, &contigs, &summary, &inputs)?;
     timer.lap_total("building the feature table");
+    let subject = format!("this run's calls ({})", args.vcf.display());
+    if let Some(warning) = gvcf_annotations_warning(&subject, table.info(), &models, &args.models) {
+        log::warn!("{warning}");
+    }
     let not_difficult =
         not_difficult.or_else(|| not_difficult_feature.map(|index| regions.swap_remove(index)));
     let policy = args.policy.policy(args.mode, &contigs, not_difficult, indel_genotype)?;
@@ -5960,6 +6037,230 @@ mod tests {
                  vcf, or use a model trained on `gvcf` features"
             );
             assert_eq!(error.to_string(), expected);
+        }
+
+        /// Writes, of the calls of [`write_calls`], a VCF without the raw annotations
+        /// (`noraw.vcf.gz`) and the HaplotypeCaller gVCF they were called in (`raw.g.vcf.gz`): no
+        /// QUALapprox or VarDP, a `<NON_REF>` allele, and FORMAT/PL and FORMAT/AD from which
+        /// ReblockGVCF's QUALapprox and VarDP are those of `calls.vcf.gz`.
+        fn write_unreblocked_gvcf(dir: &Path) {
+            write_calls(dir);
+            let is_reblocked = |line: &str| {
+                ["QUALapprox", "VarDP"]
+                    .iter()
+                    .any(|key| line.starts_with(&format!("##INFO=<ID={key},")))
+            };
+            let is_raw = |key: &str| crate::gvcf::RAW_ANNOTATION_INFO.contains(&key);
+            let header_without = |drop: &dyn Fn(&str) -> bool| -> String {
+                HEADER.lines().filter(|line| !drop(line)).map(|line| format!("{line}\n")).collect()
+            };
+            let mut gvcf = header_without(&is_reblocked).replace(
+                "#CHROM",
+                "##ALT=<ID=NON_REF,Description=\"Any other allele\">\n\
+                 ##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"PL\">\n#CHROM",
+            );
+            let mut vcf = header_without(&|line: &str| {
+                let id = line.strip_prefix("##INFO=<ID=").and_then(|r| r.split(',').next());
+                id.is_some_and(is_raw)
+            });
+            for line in read_gzip(&dir.join("calls.vcf.gz")).lines().filter(|l| !l.starts_with('#'))
+            {
+                let columns: Vec<&str> = line.split('\t').collect();
+                let info: Vec<&str> = columns[7].split(';').collect();
+                let kept = |keep: &dyn Fn(&str) -> bool| -> Vec<&str> {
+                    info.iter()
+                        .copied()
+                        .filter(|entry| keep(entry.split('=').next().unwrap()))
+                        .collect()
+                };
+                let mut raw = kept(&|key| key != "QUALapprox" && key != "VarDP");
+                let as_raw_mq =
+                    raw.iter().position(|entry| entry.starts_with("AS_RAW_MQ=")).unwrap();
+                let with_non_ref = format!("{}|0", raw[as_raw_mq]);
+                raw[as_raw_mq] = &with_non_ref;
+                let qual = columns[5];
+                let mut record: Vec<String> = columns.iter().map(ToString::to_string).collect();
+                record[4] = format!("{},<NON_REF>", columns[4]);
+                record[7] = raw.join(";");
+                record[8] = format!("{}:PL", columns[8]);
+                record[9] = format!("{},0:{qual},0,300,320,330,600", columns[9]);
+                gvcf.push_str(&record.join("\t"));
+                gvcf.push('\n');
+                let mut call: Vec<String> = columns.iter().map(ToString::to_string).collect();
+                call[7] = kept(&|key| !is_raw(key)).join(";");
+                vcf.push_str(&call.join("\t"));
+                vcf.push('\n');
+            }
+            write_bgzf_indexed(&dir.join("raw.g.vcf.gz"), &gvcf);
+            write_bgzf_indexed(&dir.join("noraw.vcf.gz"), &vcf);
+        }
+
+        /// A VCF with HaplotypeCaller's own gVCF: extract records that the annotations were
+        /// computed, with the features of the VCF that keeps ReblockGVCF's; a model trained on
+        /// read tables evaluates and scores it alike; and a model trained on both records mixed.
+        #[test]
+        fn haplotype_callers_own_gvcf_extracts_trains_evaluates_and_scores() {
+            let dir = tempfile::TempDir::new().unwrap();
+            write_unreblocked_gvcf(dir.path());
+            let path = |name: &str| dir.path().join(name).display().to_string();
+            let extract = |sample: &str, vcf: &str, gvcf: Option<&str>| {
+                let table = path(&format!("{sample}.{vcf}.parquet"));
+                let base = ["extract", "--vcf", &path(vcf), "--happy", &path("happy.vcf")];
+                let gvcf = gvcf.map(path);
+                let gvcf: Vec<&str> =
+                    gvcf.as_deref().map_or_else(Vec::new, |gvcf| vec!["--gvcf", gvcf]);
+                let rest = ["--contigs", "chr1", "--sample", sample, "-o", &table];
+                run(&[&base[..], &gvcf, &rest].concat());
+                table
+            };
+            let read = extract("S1", "calls.vcf.gz", None);
+            let computed = extract("S1", "noraw.vcf.gz", Some("raw.g.vcf.gz"));
+            let (read_table, computed_table) = (
+                FeatureTable::read_parquet(&read).unwrap(),
+                FeatureTable::read_parquet(&computed).unwrap(),
+            );
+            assert_eq!(read_table.info().gvcf_annotations, GvcfAnnotations::Read);
+            assert_eq!(computed_table.info().gvcf_annotations, GvcfAnnotations::Computed);
+            for feature in ["mq", "dp_norm", "qd", "as_alt_frac", "sor", "n_alt"] {
+                let (a, b) = (
+                    read_table.f64_column(feature).unwrap(),
+                    computed_table.f64_column(feature).unwrap(),
+                );
+                let same =
+                    a.iter().zip(b.iter()).all(|(a, b)| a == b || (a.is_nan() && b.is_nan()));
+                assert!(same, "{feature}: {a:?} != {b:?}");
+            }
+
+            let train = |tables: &[&str], output: &str| {
+                let model = path(output);
+                let base = ["train", "--variant-type", "snp", "--max-rounds", "10", "-o", &model];
+                run(&[&base[..], &["--tables"], tables].concat());
+                model
+            };
+            let read_model =
+                train(&[&read, &extract("S2", "calls.vcf.gz", None)], "read.winnowr.json");
+            assert!(!std::fs::read_to_string(&read_model).unwrap().contains("gvcf_annotations"));
+            let mixed =
+                train(&[&computed, &extract("S2", "calls.vcf.gz", None)], "mixed.winnowr.json");
+            assert!(
+                std::fs::read_to_string(&mixed).unwrap().contains(r#""gvcf_annotations":"mixed""#)
+            );
+
+            // evaluate takes the computed table as the read one, warning (once) that they differ.
+            let warned = |logs: &[(log::Level, String)]| {
+                let warnings = logs.iter().filter(|(level, message)| {
+                    *level == log::Level::Warn && message.contains("trained on gVCF annotations")
+                });
+                match warnings.count() {
+                    0 => false,
+                    1 => true,
+                    n => panic!("{n} warnings about gVCF annotations: {logs:?}"),
+                }
+            };
+            let evaluate = |table: &str, output: &str| {
+                let args =
+                    ["evaluate", "--models", &read_model, "--table", table, "-o", &path(output)];
+                let (result, logs) = captured_logs::capture(|| try_run(&args));
+                result.unwrap();
+                (std::fs::read_to_string(path(output)).unwrap(), warned(&logs))
+            };
+            let (from_computed, computed_warned) = evaluate(&computed, "computed.tsv");
+            let (from_read, read_warned) = evaluate(&read, "read.tsv");
+            assert_eq!(from_computed, from_read);
+            assert!(computed_warned && !read_warned);
+
+            // score decides the same from the VCF and HaplotypeCaller's gVCF as from the VCF that
+            // keeps the annotations.
+            let score_with = |model: &str, vcf: &str, gvcf: Option<&str>, output: &str| {
+                let base = ["score", "--vcf", &path(vcf), "--models", model, "-o", &path(output)];
+                let gvcf = gvcf.map(path);
+                let gvcf: Vec<&str> =
+                    gvcf.as_deref().map_or_else(Vec::new, |gvcf| vec!["--gvcf", gvcf]);
+                let (result, logs) =
+                    captured_logs::capture(|| try_run(&[&base[..], &gvcf].concat()));
+                result.unwrap();
+                let lines: Vec<String> = read_gzip(&dir.path().join(output))
+                    .lines()
+                    .filter(|line| !line.starts_with('#'))
+                    .map(|line| {
+                        let columns: Vec<&str> = line.split('\t').collect();
+                        format!(
+                            "{} {}",
+                            columns[6],
+                            columns[7]
+                                .split(';')
+                                .filter(|e| e.starts_with("WINNOWR"))
+                                .collect::<Vec<_>>()
+                                .join(";")
+                        )
+                    })
+                    .collect();
+                (lines, warned(&logs))
+            };
+            // The model was trained on read annotations: only computed ones warn.
+            let raw = Some("raw.g.vcf.gz");
+            let (from_raw, raw_warned) =
+                score_with(&read_model, "noraw.vcf.gz", raw, "raw.scored.vcf.gz");
+            let (from_read, read_warned) =
+                score_with(&read_model, "calls.vcf.gz", None, "read.scored.vcf.gz");
+            assert_eq!(from_raw, from_read);
+            assert!(raw_warned && !read_warned);
+            assert_eq!(from_raw.len(), CALLS);
+            assert!(from_raw.iter().all(|line| line.contains("WINNOWR_P=")), "{from_raw:?}");
+            // A model trained on tables extracted with HaplotypeCaller's gVCF records it, so
+            // scoring with that gVCF does not warn, and a model trained on both is not warned
+            // about either.
+            let computed_model = train(
+                &[&computed, &extract("S2", "noraw.vcf.gz", Some("raw.g.vcf.gz"))],
+                "computed.winnowr.json",
+            );
+            let text = std::fs::read_to_string(&computed_model).unwrap();
+            assert!(text.contains(r#""gvcf_annotations":"computed""#));
+            for model in [&computed_model, &mixed] {
+                let (_, warned) = score_with(model, "noraw.vcf.gz", raw, "again.scored.vcf.gz");
+                assert!(!warned, "{model}");
+            }
+
+            // A table whose gVCF annotations changed since training preflight is not trained on.
+            let mut table = FeatureTable::read_parquet(&computed).unwrap();
+            let expected = table.info().clone();
+            table.info_mut().gvcf_annotations = GvcfAnnotations::Read;
+            table.write_parquet(&computed).unwrap();
+            let error =
+                read_training_table(Path::new(&computed), &TableSelection::default(), &expected)
+                    .unwrap_err()
+                    .to_string();
+            assert!(error.contains("changed gVCF annotations since training preflight"), "{error}");
+        }
+
+        /// The training tables' shared gVCF annotations, or mixed, with a warning naming a sample
+        /// of each.
+        #[test]
+        fn training_records_the_tables_gvcf_annotations() {
+            use GvcfAnnotations::{Computed, Mixed, Read};
+            let info = |sample: &'static str, annotations| (sample, annotations);
+            let merge = |tables: &[(&str, GvcfAnnotations)]| {
+                captured_logs::capture(|| GvcfAnnotations::of_training_tables(tables))
+            };
+            let (merged, logs) = merge(&[info("S1", Read), info("S2", Read)]);
+            assert_eq!(merged, Read);
+            assert!(logs.is_empty(), "{logs:?}");
+            let (merged, logs) = merge(&[info("S1", Computed), info("S2", Computed)]);
+            assert_eq!(merged, Computed);
+            assert_eq!(logs[0].0, log::Level::Info);
+            let (merged, logs) = merge(&[info("S1", Read), info("S2", Read), info("S3", Computed)]);
+            assert_eq!(merged, Mixed);
+            assert_eq!(logs.len(), 1);
+            assert_eq!(logs[0].0, log::Level::Warn);
+            assert!(
+                logs[0].1.starts_with(
+                    "--tables hold gVCF annotations obtained in different ways: S1's read from \
+                     the records that carry them (e.g. a reblocked gVCF), S3's computed from \
+                     HaplotypeCaller's un-reblocked gVCF;"
+                ),
+                "{}",
+                logs[0].1
+            );
         }
 
         /// The reads [`write_reads`] writes at call `i`: their number, how many of them have the
@@ -10157,6 +10458,54 @@ mod tests {
             ["feature table t.parquet is of reads not aligned as model m.winnowr.json's training \
               reads were: alt-project: model primary, table keep-alt"]
         );
+    }
+
+    /// Calls whose gVCF annotations were obtained another way than gVCF-source models' training
+    /// tables' get one warning naming every such model, in either direction; models trained on
+    /// both, or of another source, do not.
+    #[test]
+    fn tables_whose_gvcf_annotations_differ_from_the_models_warn_once() {
+        use GvcfAnnotations::{Computed, Mixed, Read};
+        let model = |annotations: GvcfAnnotations, source: FeatureSource| {
+            let mut model = crate::testing::separable_model(Task::Genotype, VariantType::Snp);
+            (model.info.gvcf_annotations, model.info.feature_source) = (annotations, source);
+            model
+        };
+        let gvcf = FeatureSource::Gvcf;
+        let paths = [PathBuf::from("snp.json"), PathBuf::from("indel.json")];
+        let mut info = crate::testing::call_table(&[]).info().clone();
+        let warning = |models: &[WinnowrModel], info: &FeatureTableInfo| {
+            gvcf_annotations_warning("feature table t.parquet", info, models, &paths)
+        };
+        let read_models = [model(Read, gvcf), model(Read, gvcf)];
+        assert_eq!(warning(&read_models, &info), None);
+        info.gvcf_annotations = Computed;
+        assert_eq!(
+            warning(&read_models, &info).as_deref(),
+            Some(
+                "models snp.json, indel.json were trained on gVCF annotations read from a \
+                 reblocked gVCF, but those of feature table t.parquet are computed from \
+                 HaplotypeCaller's raw gVCF; the values match except at calls ReblockGVCF \
+                 re-genotypes, spanning deletions (`*`) it drops, and sites without RAW_MQandDP; \
+                 retrain the models on tables whose annotations were obtained the same way to \
+                 clear this warning"
+            )
+        );
+        // A model trained on computed annotations clears it; one still read is named alone.
+        let only_snp = warning(&[model(Read, gvcf), model(Computed, gvcf)], &info).unwrap();
+        assert!(only_snp.starts_with("models snp.json were trained"), "{only_snp}");
+        assert_eq!(warning(&[model(Computed, gvcf), model(Computed, gvcf)], &info), None);
+        info.gvcf_annotations = Read;
+        let reverse = warning(&[model(Computed, gvcf)], &info).unwrap();
+        assert!(
+            reverse.starts_with(
+                "models snp.json were trained on gVCF annotations computed from \
+                 HaplotypeCaller's raw gVCF, but those of feature table t.parquet are read"
+            ),
+            "{reverse}"
+        );
+        assert_eq!(warning(&[model(Mixed, gvcf)], &info), None);
+        assert_eq!(warning(&[model(Computed, FeatureSource::Vcf)], &info), None);
     }
 
     #[rstest]

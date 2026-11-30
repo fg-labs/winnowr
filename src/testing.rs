@@ -337,6 +337,22 @@ pub const RAW_FIELDS: &str = "\
 ##INFO=<ID=AS_RAW_MQ,Number=1,Type=String,Description=\"Allele-specific raw MQ\">
 ";
 
+/// The declarations of a gVCF besides its INFO and FORMAT fields: the `<NON_REF>` allele and the
+/// reference blocks' INFO/END.
+pub const GVCF_FIELDS: &str = "\
+##ALT=<ID=NON_REF,Description=\"Any other allele\">
+##INFO=<ID=END,Number=1,Type=Integer,Description=\"End of the block\">
+";
+
+/// The raw annotations of HaplotypeCaller's own (un-reblocked) gVCF, with no QUALapprox or VarDP,
+/// and the FORMAT/DP and FORMAT/MIN_DP of its records.
+pub const UNREBLOCKED_FIELDS: &str = "\
+##INFO=<ID=RAW_MQandDP,Number=2,Type=Integer,Description=\"Raw MQ and DP\">
+##INFO=<ID=AS_RAW_MQ,Number=1,Type=String,Description=\"Allele-specific raw MQ\">
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read depth\">
+##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"Minimum depth of the block\">
+";
+
 /// The INFO and FORMAT declarations that a VCF from HaplotypeCaller's default (non-gVCF) mode, or
 /// from GenotypeGVCFs, adds to [`CALL_FIELDS`], and that the VCF feature source reads.
 pub const DEFAULT_MODE_FIELDS: &str = "\
@@ -768,6 +784,7 @@ pub fn separable_model_of(
             .contains(&feature)
             .then(crate::pileup::PileupOptions::default),
         feature_source: crate::feature_source::FeatureSource::Gvcf,
+        gvcf_annotations: crate::feature_source::GvcfAnnotations::Read,
         alignment: None,
         region_digests: std::collections::BTreeMap::new(),
         policy_region_digests: std::collections::BTreeMap::new(),

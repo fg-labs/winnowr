@@ -25,6 +25,7 @@ information and, under `booster`, the XGBoost booster in XGBoost's JSON format. 
 | `strlen_settings`    | the read settings of the repeat-length evidence it was trained on              |
 | `pileup_settings`    | the settings of the pileup evidence it was trained on                          |
 | `feature_source`     | `vcf` for a model trained on features derived from the VCF, `alignments:` and the read settings for one trained on features measured from the reads too (see [Feature sources](feature-sources.md)); absent for `gvcf` |
+| `gvcf_annotations`   | `computed` for a `gvcf`-source model whose training tables' QUALapprox, VarDP and AS_RAW_MQ were computed from HaplotypeCaller's un-reblocked gVCF, `mixed` when some were and some were read (see [HaplotypeCaller's un-reblocked gVCF](feature-sources.md#haplotypecallers-un-reblocked-gvcf)); absent when read |
 | `region_digests`     | the digest of each region BED the features use, by name, as the training tables record it: an object of `sha256` (of the merged intervals as text), `intervals` and `bases`; absent when unknown |
 | `policy_region_digests` | the digest of each region BED of the decision policy (`train --policy-regions`, today only `notinalldifficultregions`); absent when none was given |
 | `alignment`          | how the training reads were aligned: an object of tags (e.g. `{"aligner": "bwa-mem3", "alt-project": "primary", ...}`, see [Alignment provenance](alignment-provenance.md)); absent when unknown |
@@ -65,6 +66,11 @@ set of models, without scoring, and reports every problem. When it loads a model
   default, `gvcf`), read settings included for a `alignments` source; older winnowr versions
   refuse a model of another source, but read its feature tables as `gvcf`. See
   [Feature sources](feature-sources.md).
+- **gVCF annotations.** `score`, `evaluate` and `stratify` warn, once per run, when the calls' or
+  table's `gvcf_annotations` differ from some models' (not for a `mixed` model); retraining on
+  tables whose annotations were obtained the same way clears it. Older winnowr versions refuse a
+  model that records `computed` or `mixed`. See
+  [HaplotypeCaller's un-reblocked gVCF](feature-sources.md#haplotypecallers-un-reblocked-gvcf).
 - **Alignment provenance.** `score` compares the model's `alignment` with how the reads were
   aligned, and warns where they differ (an error with `--strict-provenance`). A model that records
   none (as models of older winnowr versions) is not checked; older winnowr versions refuse a model
