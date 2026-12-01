@@ -31,8 +31,8 @@ use crate::model::{
     check_reference,
 };
 use crate::model_evidence::{
-    Measuring, check_supplied, check_table, measure_and_decide, models_options, models_using,
-    read_for_models, shared_options,
+    EvidenceOutputs, Measuring, check_output_needed, check_supplied, check_table,
+    measure_and_decide, models_options, models_using, read_for_models, shared_options,
 };
 use crate::model_set::{
     Check, ModelSet, Problem, ReadsCheck, RegionPlan, ResolvedRegion, RunRegions, SetInputs,
@@ -1067,13 +1067,36 @@ pub(crate) struct ScoreArgs {
     /// models that do not need them score, the two sharing -t threads (score runs within -t
     /// threads in all, apart from htslib's I/O thread per file, so set -t to the number of cores
     /// it may use). With -t 1, or when every
-    /// model needs the evidence, the reads are measured first, then the models score.
+    /// model needs the evidence, the reads are measured first, then the models score. To keep
+    /// what it measures as tables, see --strlen-out and --pileup-out.
     #[arg(long, requires = "reference")]
     pub(crate) alignments: Option<PathBuf>,
 
     /// The indexed, uncompressed reference FASTA, for --alignments (also used to decode CRAM).
     #[arg(long, requires = "alignments")]
     pub(crate) reference: Option<PathBuf>,
+
+    /// Also write the repeat-length evidence measured from --alignments as a strlen table (`.gz`
+    /// or `.bgz`, in any case, is BGZF-compressed), for `extract --strlen` or `score --strlen` (of
+    /// models that do not need --alignments): the table `winnowr strlen --regions <the models'
+    /// contigs> --reads <the models' read settings>` writes, with the same alignment provenance.
+    /// Written once the reads are measured, before the models that need it score; as in `strlen`,
+    /// a change to the reads' alignment provenance or raw @PG/@SQ records since `score` read their
+    /// header is then an error (unless --alignment-tags none). An error unless a model
+    /// uses repeat-length features.
+    #[arg(long, value_name = "PATH", requires = "alignments")]
+    pub(crate) strlen_out: Option<PathBuf>,
+
+    /// Also write the allele read counts measured from --alignments as a pileup table (`.gz` or
+    /// `.bgz`, in any case, is BGZF-compressed), for `extract --pileup` or `score --pileup` (of
+    /// models that do not need --alignments): the table `winnowr pileup --regions <the models'
+    /// contigs> --settings <the models' settings>` writes, with the same alignment provenance.
+    /// Written once the reads are counted, before the models that need it score; as in `pileup`,
+    /// a change to the reads' alignment provenance or raw @PG/@SQ records since `score` read their
+    /// header is then an error (unless --alignment-tags none). An error unless a model
+    /// uses pileup features.
+    #[arg(long, value_name = "PATH", requires = "alignments")]
+    pub(crate) pileup_out: Option<PathBuf>,
 
     /// How the reads were aligned (read from the header of --alignments and the --strlen and
     /// --pileup tables, which must agree), compared with how the models' training reads were.
@@ -1157,7 +1180,8 @@ pub(crate) struct CheckModelsArgs {
 /// reads per site. Unmapped, secondary, supplementary, duplicate and QC-failed reads are not
 /// used. Writes the read settings and then one row per indel record with a pure insertion or
 /// deletion allele (other records are skipped, and counted in the log); give the output(s) to
-/// `extract --strlen` or `score --strlen` (or let `score --alignments` measure them itself).
+/// `extract --strlen` or `score --strlen` (or let `score --alignments` measure them itself, and
+/// write them with `--strlen-out`).
 #[derive(Debug, Args)]
 pub(crate) struct StrlenArgs {
     /// The indexed VCF of the calls (the VCF given to `extract` or `score`).
@@ -1206,7 +1230,7 @@ pub(crate) struct StrlenArgs {
 /// outside it), compared with each allele's. Records of other types (e.g. MNPs) and indels
 /// without a pure insertion or deletion allele are skipped. Writes the settings and then one row
 /// per record; give the output(s) to `extract --pileup` or `score --pileup` (or let `score
-/// --alignments` count them itself).
+/// --alignments` count them itself, and write them with `--pileup-out`).
 #[derive(Debug, Args)]
 pub(crate) struct PileupArgs {
     /// The indexed VCF of the calls (the VCF given to `extract` or `score`).
@@ -1258,9 +1282,57 @@ fn check_output_dir(option: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Checks that an output file of `option` can be written: that it is not a directory, that it (if
+/// it exists) or its directory is writable, and that the directory of a regular file it replaces
+/// is writable, so that an output written only after a long pass over the reads fails before it.
+/// Advisory: nothing is created, and the writer still reports a file it cannot write.
+///
+/// # Errors
+///
+/// Returns an error naming the option and the path if it cannot be written.
+fn check_output_writable(option: &str, path: &Path) -> Result<()> {
+    use rustix::fs::{Access, access};
+    if path.is_dir() {
+        bail!("the output {} (of {option}) is a directory", path.display());
+    }
+    // What the table writer would refuse fails now, before the evidence is measured.
+    crate::evidence::check_destination(path).with_context(|| {
+        format!("the output {} (of {option}) cannot be written", path.display())
+    })?;
+    // A file is made in a directory only if the directory can be both written and searched.
+    let (target, mode, what) = if path.exists() {
+        (path, Access::WRITE_OK, "file is not writable")
+    } else {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        (parent, Access::WRITE_OK | Access::EXEC_OK, "directory is not writable and searchable")
+    };
+    if let Err(error) = access(target, mode) {
+        bail!(
+            "the output {} (of {option}) cannot be written: its {what} ({error})",
+            path.display()
+        );
+    }
+    // A regular file is replaced by a table written beside it, which its directory must allow
+    // (see `crate::evidence::write_table`); a pipe, device or descriptor is written in place.
+    let replaced = std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
+        && !crate::evidence::names_a_descriptor(path);
+    if replaced {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        if let Err(error) = access(parent, Access::WRITE_OK) {
+            bail!(
+                "the output {} (of {option}) cannot be replaced: its directory is not writable \
+                 ({error})",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Runs `winnowr pileup`.
 fn pileup(args: &PileupArgs) -> Result<()> {
     check_output_dir("--output", &args.output)?;
+    check_output_writable("--output", &args.output)?;
     let started = std::time::Instant::now();
     let tags = args.alignment_tags.tags()?;
     let alignment = recorded_alignment(tags.as_ref(), Some(&args.alignments), Vec::new())?;
@@ -1283,6 +1355,7 @@ fn pileup(args: &PileupArgs) -> Result<()> {
 fn strlen(args: &StrlenArgs) -> Result<()> {
     let started = std::time::Instant::now();
     check_output_dir("--output", &args.output)?;
+    check_output_writable("--output", &args.output)?;
     let tags = args.alignment_tags.tags()?;
     let alignment = recorded_alignment(tags.as_ref(), Some(&args.alignments), Vec::new())?;
     let inputs = ReadInputs {
@@ -3204,24 +3277,51 @@ fn score_with<F: FnOnce()>(
     args.policy.validate()?;
     check_policy_region_names(&args.regions)?;
     check_output_dir("--output", &args.output)?;
+    // The evidence tables written as the reads are measured (--strlen-out, --pileup-out).
+    let table_outputs: Vec<(&str, &Path)> = [
+        ("--strlen-out", args.strlen_out.as_deref()),
+        ("--pileup-out", args.pileup_out.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(option, path)| Some((option, path?)))
+    .collect();
+    for &(option, path) in &table_outputs {
+        check_output_dir(option, path)?;
+        check_output_writable(option, path)?;
+    }
     // Checked again (for the VCF) as it is written, but now too, before any pass over the reads.
     // Optional inputs are checked once the models say whether they are read.
     let inputs = [("VCF", Some(args.vcf.as_path()), InputIndexes::Vcf)];
-    // The index written beside the output must be none of them either.
+    // The index written beside the output, and the evidence tables, must be none of them either.
+    let output_index = crate::scoring::scored_vcf_index(&args.output);
     let outputs: Vec<PathBuf> = std::iter::once(args.output.clone())
-        .chain(crate::scoring::scored_vcf_index(&args.output))
+        .chain(output_index.clone())
+        .chain(table_outputs.iter().map(|(_, path)| path.to_path_buf()))
         .collect();
     for output in &outputs {
         check_output_not_inputs(output, &inputs, &[], &[], &[])?;
         let models = args.models.iter().map(|model| ("model", model.as_path()));
         crate::scoring::check_output_not_input(output, models)?;
     }
-    if let Some(output_index) = crate::scoring::scored_vcf_index(&args.output) {
+    if let Some(output_index) = output_index.as_deref() {
         crate::scoring::check_output_not_input(
-            &output_index,
+            output_index,
             [("scored VCF", args.output.as_path())],
         )?;
     }
+    // Nor may an evidence table overwrite another output, whether or not they exist yet (checked
+    // again as each table and the VCF are written).
+    let named_outputs: Vec<(&str, &Path)> = std::iter::once(("--output", args.output.as_path()))
+        .chain(output_index.as_deref().map(|index| ("the --output index", index)))
+        .chain(table_outputs.iter().copied())
+        .collect();
+    let check_outputs_distinct = || -> Result<()> {
+        if table_outputs.is_empty() {
+            return Ok(());
+        }
+        crate::scoring::check_outputs_distinct(&named_outputs)
+    };
+    check_outputs_distinct()?;
     // Each model file is resolved and read once: its information is checked before its booster is
     // parsed, so a set that cannot be scored never pays for parsing the boosters, and its region
     // BEDs are looked for beside the file read, even if a staged symlink is retargeted meanwhile.
@@ -3247,6 +3347,9 @@ fn score_with<F: FnOnce()>(
     // Protect feature inputs before provenance inspection can open the same paths.
     let needs_strlen = models_using::<StrlenOptions>(&infos, &args.models);
     let needs_pileup = models_using::<PileupOptions>(&infos, &args.models);
+    // Only evidence a model uses is measured, with its settings, and so can be written.
+    check_output_needed::<StrlenOptions>(&needs_strlen, args.strlen_out.as_deref())?;
+    check_output_needed::<PileupOptions>(&needs_pileup, args.pileup_out.as_deref())?;
     let uses_reads =
         infos.iter().any(|info| matches!(info.feature_source, FeatureSource::VcfAlignments(_)))
             || !needs_strlen.is_empty()
@@ -3290,6 +3393,15 @@ fn score_with<F: FnOnce()>(
         // Required rows still load, but legacy models need no provenance parsing or agreement.
         (ReadsAlignment::default(), AlignmentSnapshots::default())
     };
+    // The evidence tables record how the reads were aligned, as `strlen` and `pileup` do: as
+    // checked, or for legacy models (whose provenance is not checked) read for the tables alone.
+    let writes_tables = !table_outputs.is_empty();
+    let table_reads = if writes_tables && !checks_provenance {
+        reads_alignment(tags.as_ref(), args.alignments.as_deref(), Vec::new())?
+    } else {
+        ReadsAlignment::default()
+    };
+    let tables_alignment = if checks_provenance { &checked_reads } else { &table_reads };
     let pending_alignment = checks_provenance
         && !matches!(evidence_tags, Some(AlignmentTags::None))
         && evidence.alignment_pending();
@@ -3381,8 +3493,14 @@ fn score_with<F: FnOnce()>(
     }
     // The settings the models' evidence must be measured with.
     let strlen_options = models_options::<StrlenOptions>(&infos, &args.models)?;
-    let expected_alignment =
-        alignment_expectation(&checked_reads, tags.as_ref(), args.provenance.strict_provenance);
+    // The reads measured must be those whose header the tables record: as the standalone
+    // commands, a change to the reads' provenance or raw @PG/@SQ records since their header was
+    // read fails a run that writes them (nothing is checked with `--alignment-tags none`).
+    let expected_alignment = alignment_expectation(
+        tables_alignment,
+        tags.as_ref(),
+        args.provenance.strict_provenance || writes_tables,
+    );
     let check = |path: &Path,
                  preflight: Option<&Option<AlignmentProvenance>>,
                  actual: Option<&AlignmentProvenance>| {
@@ -3535,9 +3653,36 @@ fn score_with<F: FnOnce()>(
         dp_median: args.dp_median,
     };
     let pileup_with_reads = pileup_options.filter(|_| read_annotations.is_some());
+    // Each table is checked again just before it is written, as the VCF is: it must be none of
+    // the inputs (the calls, the reads and the reference, the models and the region BEDs) nor
+    // another output, even if a path has changed since.
+    let check_table = |path: &Path| -> Result<()> {
+        check_output_not_resolved_inputs(path, &protected_reads, &[], &[], &[])?;
+        let calls = [("VCF", Some(args.vcf.as_path()), InputIndexes::Vcf)];
+        check_output_not_inputs(path, &calls, &[], &[], &[])?;
+        let consumed = args
+            .models
+            .iter()
+            .chain(&resolved)
+            .map(|path| ("model", path.as_path()))
+            .chain(protected_beds.iter().map(|path| ("region BED", path.as_path())));
+        crate::scoring::check_output_not_input(path, consumed)?;
+        check_output_not_bed_identities(path, &bed_identities)?;
+        check_outputs_distinct()
+    };
+    let evidence_outputs = EvidenceOutputs {
+        strlen: args.strlen_out.as_deref(),
+        pileup: args.pileup_out.as_deref(),
+        alignment: tables_alignment.provenance.as_ref(),
+        check: &check_table,
+    };
     let source =
         prepare_source(feature_source, args.gvcf.as_deref(), reads, pileup_with_reads, &checks)?;
     timer.lap_total("preparing the source");
+    // The alignments feature source counts the pileup with the read annotations.
+    if let Some(pileup) = source.pileup() {
+        evidence_outputs.write_pileup(&pileup.rows, pileup.options)?;
+    }
     // --pileup conflicts with --alignments, so the pileup is either read or measured.
     let pileup = pileup.as_ref().or(source.pileup());
     let mut inputs =
@@ -3556,7 +3701,13 @@ fn score_with<F: FnOnce()>(
     let decisions = match measure {
         None => decide_calls(&table, &models, &policy)?,
         Some((measure, strlen, pileup)) => {
-            let measuring = Measuring { inputs: &measure, strlen, pileup, contigs: &contigs };
+            let measuring = Measuring {
+                inputs: &measure,
+                strlen,
+                pileup,
+                contigs: &contigs,
+                outputs: &evidence_outputs,
+            };
             measure_and_decide(table, &mut models, &policy, &measuring)?
         }
     };
@@ -3564,7 +3715,8 @@ fn score_with<F: FnOnce()>(
     before_output_check();
     // Recheck the retained provenance inputs just before writing: output symlinks may have changed
     // since preflight. Skipped streams were never inputs and remain excluded.
-    let output_index = crate::scoring::scored_vcf_index(&args.output);
+    // The tables written must not have become the VCF's path either.
+    check_outputs_distinct()?;
     for output in std::iter::once(args.output.as_path()).chain(output_index.as_deref()) {
         check_output_not_resolved_inputs(
             output,
@@ -4266,6 +4418,8 @@ mod tests {
     #[case::score_alignments_without_reference(&["score", "--vcf", "v", "-o", "o", "--models", "m", "--alignments", "a.cram"], ErrorKind::MissingRequiredArgument)]
     #[case::score_reference_without_alignments(&["score", "--vcf", "v", "-o", "o", "--models", "m", "--reference", "r.fa"], ErrorKind::MissingRequiredArgument)]
     #[case::score_alignments_and_strlen(&["score", "--vcf", "v", "-o", "o", "--models", "m", "--alignments", "a.cram", "--reference", "r.fa", "--strlen", "s.tsv"], ErrorKind::ArgumentConflict)]
+    #[case::score_strlen_out_without_alignments(&["score", "--vcf", "v", "-o", "o", "--models", "m", "--strlen-out", "s.tsv"], ErrorKind::MissingRequiredArgument)]
+    #[case::score_pileup_out_without_alignments(&["score", "--vcf", "v", "-o", "o", "--models", "m", "--pileup-out", "p.tsv"], ErrorKind::MissingRequiredArgument)]
     #[case::missing_subcommand(&[], ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand)]
     #[case::unknown_subcommand(&["rescore"], ErrorKind::InvalidSubcommand)]
     #[case::extract_without_vcf(&["extract", "-o", "t.parquet"], ErrorKind::MissingRequiredArgument)]
@@ -6933,14 +7087,18 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("evidence.tsv");
             let tags = AlignmentTags::parse(&tags.into_iter().collect::<Vec<_>>()).unwrap();
+            // Written in place, as a producer rewriting the table would (`write_table` renames a
+            // new file into place, which a retained handle would not see).
             let write = |value: Option<&str>| {
+                let staged = dir.path().join("staged.tsv");
                 write_table::<PileupOptions>(
-                    &path,
+                    &staged,
                     PileupOptions::default(),
                     value.map(crate::testing::bwa_provenance).as_ref(),
                     std::iter::empty(),
                 )
                 .unwrap();
+                std::fs::write(&path, std::fs::read(&staged).unwrap()).unwrap();
             };
             write(before);
             // The snapshot as scoring takes it, through the handle its rows are read from.
@@ -8258,14 +8416,18 @@ mod tests {
             let known = dir.path().join("known.tsv");
             let missing = dir.path().join("missing.tsv");
             let alignment = crate::testing::bwa_provenance("primary");
+            // Written in place, as a producer rewriting a shard would (`write_table` renames a
+            // new file into place, which a handle already open would not see).
             let write = |path: &Path, provenance: Option<&AlignmentProvenance>| {
+                let staged = dir.path().join("staged.tsv");
                 crate::evidence::write_table::<PileupOptions>(
-                    path,
+                    &staged,
                     PileupOptions::default(),
                     provenance,
                     std::iter::empty(),
                 )
                 .unwrap();
+                std::fs::write(path, std::fs::read(&staged).unwrap()).unwrap();
             };
             write(&known, Some(&alignment));
             write(&missing, None);
@@ -10160,6 +10322,452 @@ mod tests {
                 StrlenTables::new(options, rows)
             );
         }
+
+        /// `score --strlen-out` and `--pileup-out`: the tables `score --alignments` writes as it
+        /// measures the reads.
+        mod evidence_outputs {
+            use super::*;
+            use crate::testing::TestRead;
+
+            /// 80 bases of flank, an A10 tract and 80 bases of flank (0-based 122 and 130 are Gs).
+            fn reference() -> String {
+                format!("{}{}{}", "CGTC".repeat(20), "A".repeat(10), "GCTG".repeat(20))
+            }
+
+            /// The contigs, in the VCF's order; the models' order is the reverse.
+            const CONTIGS: [&str; 2] = ["chr1", "chr2"];
+
+            /// The models' read settings of the repeat-length evidence (not the defaults, so a
+            /// table measured with the defaults would differ).
+            const STRLEN_SETTINGS: &str = "mapq30,flank4";
+
+            /// The models' pileup settings (not the defaults).
+            const PILEUP_SETTINGS: &str = "mapq30,bq15,flank4";
+
+            /// The reads, calls and models of the tests in a temporary directory: on each contig
+            /// an indel in the tract (`CA>C` at 80) and SNPs (`G>T`) at 123 and 131, with reads
+            /// spanning all three, some with the SNPs' alternate bases.
+            struct Setup {
+                dir: tempfile::TempDir,
+            }
+
+            impl Setup {
+                /// Writes the calls, reads (with an aligner `@PG` record) and reference, and the
+                /// models: an indel model with repeat-length features, a SNP model with pileup
+                /// features and a SNP promote model of neither; each records `alignment`.
+                fn new(alignment: Option<&AlignmentProvenance>) -> Self {
+                    let setup = Self { dir: tempfile::TempDir::new().unwrap() };
+                    let dir = setup.dir.path();
+                    let reference = reference();
+                    let length = reference.len();
+                    let sequences: Vec<(&str, &str)> =
+                        CONTIGS.iter().map(|contig| (*contig, reference.as_str())).collect();
+                    crate::testing::write_fasta(dir, &sequences);
+                    let declared: String = CONTIGS
+                        .iter()
+                        .map(|contig| format!("##contig=<ID={contig},length={length}>\n"))
+                        .collect();
+                    let mut vcf = HEADER.replace("##contig=<ID=chr1,length=100000>\n", &declared);
+                    for contig in CONTIGS {
+                        for (pos, reference, alt) in
+                            [(80, "CA", "C"), (123, "G", "T"), (131, "G", "T")]
+                        {
+                            vcf.push_str(&format!(
+                                "{contig}\t{pos}\t.\t{reference}\t{alt}\t50\tPASS\tDP=20;RAW_MQandDP=72000,20;QUALapprox=50;VarDP=20;AS_RAW_MQ=72000|72000\tGT:GQ:AD\t0/1:50:10,10\n"
+                            ));
+                        }
+                    }
+                    write_bgzf_indexed(&dir.join("calls.vcf.gz"), &vcf);
+                    // 100-base reads from 40: the tract with its flanks, and both SNPs.
+                    let with_alts = |alts: &[usize]| {
+                        let mut bases = reference.as_bytes()[40..140].to_vec();
+                        for &pos in alts {
+                            bases[pos - 40] = b'T';
+                        }
+                        String::from_utf8(bases).unwrap()
+                    };
+                    let (plain, one, both) =
+                        (with_alts(&[]), with_alts(&[130]), with_alts(&[122, 130]));
+                    let read = |name, bases| TestRead {
+                        name,
+                        pos: 40,
+                        cigar: "100M",
+                        flag: 0,
+                        mapq: 60,
+                        qual: 30,
+                        quals: None,
+                        bases: Some(bases),
+                    };
+                    let reads = [
+                        (0, read("a", &plain)),
+                        (0, read("b", &one)),
+                        (0, read("c", &both)),
+                        (1, read("d", &both)),
+                    ];
+                    let reads: Vec<(usize, &TestRead<'_>)> =
+                        reads.iter().map(|(tid, read)| (*tid, read)).collect();
+                    let contigs: Vec<(&str, u64)> =
+                        CONTIGS.iter().map(|contig| (*contig, length as u64)).collect();
+                    crate::testing::write_bam_on_contigs(
+                        dir,
+                        "reads.bam",
+                        &contigs,
+                        &reads,
+                        &[ALIGNER_RECORD],
+                    );
+                    let save = |mut model: WinnowrModel, name: &str| {
+                        model.info.contigs = vec!["chr2".to_string(), "chr1".to_string()];
+                        model.info.alignment = alignment.cloned();
+                        model.save(setup.path(name)).unwrap();
+                    };
+                    let mut indel = crate::testing::separable_model_of(
+                        Task::Genotype,
+                        VariantType::Indel,
+                        "sl_n_spanning",
+                    );
+                    indel.info.stutter = Some(crate::testing::fit_stutter_model(&[]));
+                    indel.info.strlen_settings = Some(STRLEN_SETTINGS.parse().unwrap());
+                    save(indel, "indel.winnowr.json");
+                    let mut snp = crate::testing::separable_model_of(
+                        Task::Genotype,
+                        VariantType::Snp,
+                        "pu_alt_mqhigh",
+                    );
+                    snp.info.pileup_settings = Some(PILEUP_SETTINGS.parse().unwrap());
+                    save(snp, "snp.winnowr.json");
+                    let promote =
+                        crate::testing::separable_model_of(Task::Promote, VariantType::Snp, "mq");
+                    save(promote, "promote.winnowr.json");
+                    setup
+                }
+
+                fn path(&self, name: &str) -> String {
+                    self.dir.path().join(name).display().to_string()
+                }
+
+                /// The `--vcf`, `--alignments` and `--reference` options.
+                fn inputs(&self) -> Vec<String> {
+                    let (vcf, bam, fasta) =
+                        (self.path("calls.vcf.gz"), self.path("reads.bam"), self.path("ref.fa"));
+                    ["--vcf", &vcf, "--alignments", &bam, "--reference", &fasta]
+                        .map(str::to_string)
+                        .to_vec()
+                }
+
+                /// The `score` command line of the models named, with `extra` options.
+                fn score(&self, models: &[&str], output: &str, extra: &[&str]) -> Vec<String> {
+                    let mut args = vec!["score".to_string()];
+                    args.extend(self.inputs());
+                    args.push("--models".to_string());
+                    args.extend(
+                        models.iter().map(|name| self.path(&format!("{name}.winnowr.json"))),
+                    );
+                    args.extend(["-o".to_string(), self.path(output)]);
+                    args.extend(extra.iter().map(|arg| (*arg).to_string()));
+                    args
+                }
+
+                /// The standalone `command` (`strlen` or `pileup`) over the models' contigs with
+                /// the models' settings, writing `output`, with `extra` options.
+                fn standalone(&self, command: &str, output: &str, extra: &[&str]) -> Vec<String> {
+                    let mut args = vec![command.to_string()];
+                    args.extend(self.inputs());
+                    let settings = match command {
+                        "strlen" => ["--reads", STRLEN_SETTINGS],
+                        _ => ["--settings", PILEUP_SETTINGS],
+                    };
+                    args.extend(settings.map(str::to_string));
+                    args.extend(["--regions", "chr2", "chr1", "-o"].map(str::to_string));
+                    args.push(self.path(output));
+                    args.extend(extra.iter().map(|arg| (*arg).to_string()));
+                    args
+                }
+
+                fn bytes(&self, name: &str) -> Vec<u8> {
+                    std::fs::read(self.dir.path().join(name)).unwrap()
+                }
+
+                /// The records (not the header) of a scored VCF.
+                fn records(&self, name: &str) -> Vec<String> {
+                    let text = read_gzip(&self.dir.path().join(name));
+                    text.lines().filter(|line| !line.starts_with('#')).map(str::to_string).collect()
+                }
+
+                /// The names of the files in the directory, sorted.
+                fn files(&self) -> Vec<String> {
+                    let mut names: Vec<String> = std::fs::read_dir(self.dir.path())
+                        .unwrap()
+                        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                        .collect();
+                    names.sort();
+                    names
+                }
+            }
+
+            /// Runs a command line on a pool of `threads` threads (`-t threads`).
+            fn run_on(args: &[String], threads: usize) -> Result<()> {
+                run_logged(args, threads).0
+            }
+
+            /// [`run_on`], returning what it logged (on the thread that ran it).
+            fn run_logged(args: &[String], threads: usize) -> (Result<()>, Vec<String>) {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                let command = parse(&args).unwrap().command;
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                let (result, logs) = pool.install(|| {
+                    captured_logs::capture(|| {
+                        dispatch(&command, NonZeroUsize::new(threads).unwrap())
+                    })
+                });
+                (result, logs.into_iter().map(|(_, message)| message).collect())
+            }
+
+            /// The tables `score --alignments` writes are those `strlen` and `pileup` write over
+            /// the models' contigs with the models' settings, alignment line included, whether
+            /// the reads are measured first (one thread) or while the promote model, which
+            /// needs neither, scores; and scoring with them gives the VCF that streaming gives.
+            #[rstest]
+            fn score_writes_the_tables_strlen_and_pileup_write(#[values(1, 4)] threads: usize) {
+                let setup = Setup::new(Some(&crate::testing::bwa_provenance("primary")));
+                let models = ["indel", "snp", "promote"];
+                let (strlen, pileup) =
+                    (setup.path("score.strlen.tsv.gz"), setup.path("score.pileup.tsv"));
+                let outputs = ["--strlen-out", strlen.as_str(), "--pileup-out", pileup.as_str()];
+                let (result, logs) =
+                    run_logged(&setup.score(&models, "streamed.vcf.gz", &outputs), threads);
+                result.unwrap();
+                let shared = logs.iter().any(|log| log.contains("while scoring the models"));
+                assert_eq!(shared, threads > 1, "{logs:?}");
+                run_on(&setup.standalone("strlen", "strlen.tsv.gz", &[]), 1).unwrap();
+                run_on(&setup.standalone("pileup", "pileup.tsv", &[]), 1).unwrap();
+                assert_eq!(setup.bytes("score.strlen.tsv.gz"), setup.bytes("strlen.tsv.gz"));
+                assert_eq!(setup.bytes("score.pileup.tsv"), setup.bytes("pileup.tsv"));
+                let strlen_text = read_gzip(&setup.dir.path().join("strlen.tsv.gz"));
+                let pileup_text = String::from_utf8(setup.bytes("pileup.tsv")).unwrap();
+                for text in [&strlen_text, &pileup_text] {
+                    assert!(text.lines().any(|line| line.starts_with("##alignment=")), "{text}");
+                    // Every contig is measured, in the models' order.
+                    let contigs: Vec<&str> = text
+                        .lines()
+                        .filter(|line| !line.starts_with('#') && !line.starts_with("chrom"))
+                        .map(|line| line.split('\t').next().unwrap())
+                        .collect();
+                    assert_eq!(contigs.first(), Some(&"chr2"), "{text}");
+                    assert_eq!(contigs.last(), Some(&"chr1"), "{text}");
+                }
+                let tables = ["--strlen", strlen.as_str(), "--pileup", pileup.as_str()];
+                let mut from_tables = setup.score(&models, "tables.vcf.gz", &tables);
+                // --strlen and --pileup conflict with --alignments and --reference.
+                let reads = from_tables.iter().position(|arg| arg == "--alignments").unwrap();
+                from_tables.drain(reads..reads + 4);
+                run_on(&from_tables, threads).unwrap();
+                assert_eq!(setup.records("tables.vcf.gz"), setup.records("streamed.vcf.gz"));
+            }
+
+            /// For models that record no alignment provenance (so `score` does not check it), the
+            /// tables still record the reads' alignment as `strlen` and `pileup` do, with the same
+            /// --alignment-tags.
+            #[rstest]
+            #[case::header(&[])]
+            #[case::none(&["--alignment-tags", "none"])]
+            #[case::overlaid(&["--alignment-tags", "alt-project=none"])]
+            fn tables_of_legacy_models_record_the_reads_alignment(#[case] tags: &[&str]) {
+                let setup = Setup::new(None);
+                let (strlen, pileup) =
+                    (setup.path("score.strlen.tsv"), setup.path("score.pileup.tsv"));
+                let outputs = ["--strlen-out", strlen.as_str(), "--pileup-out", pileup.as_str()];
+                let extra = [&outputs[..], tags].concat();
+                run_on(&setup.score(&["indel", "snp"], "scored.vcf.gz", &extra), 1).unwrap();
+                run_on(&setup.standalone("strlen", "strlen.tsv", tags), 1).unwrap();
+                run_on(&setup.standalone("pileup", "pileup.tsv", tags), 1).unwrap();
+                assert_eq!(setup.bytes("score.strlen.tsv"), setup.bytes("strlen.tsv"));
+                assert_eq!(setup.bytes("score.pileup.tsv"), setup.bytes("pileup.tsv"));
+                let text = String::from_utf8(setup.bytes("strlen.tsv")).unwrap();
+                let recorded = text.lines().any(|line| line.starts_with("##alignment="));
+                assert_eq!(recorded, tags != ["--alignment-tags", "none"], "{text}");
+            }
+
+            /// Each option writes only its own table: the run adds the VCF, its index and the
+            /// table, and nothing else.
+            #[rstest]
+            #[case::strlen("--strlen-out", "##strlen")]
+            #[case::pileup("--pileup-out", "##pileup")]
+            fn each_option_writes_only_its_table(#[case] option: &str, #[case] settings: &str) {
+                let setup = Setup::new(None);
+                let before = setup.files();
+                let path = setup.path("out.tsv");
+                let extra = [option, path.as_str()];
+                run_on(&setup.score(&["indel", "snp"], "scored.vcf.gz", &extra), 1).unwrap();
+                let added: Vec<String> =
+                    setup.files().into_iter().filter(|name| !before.contains(name)).collect();
+                assert_eq!(added, ["out.tsv", "scored.vcf.gz", "scored.vcf.gz.tbi"]);
+                let text = String::from_utf8(setup.bytes("out.tsv")).unwrap();
+                assert!(text.starts_with(settings), "{text}");
+            }
+
+            /// The tables follow the first model's contigs, whatever order the others list
+            /// them in.
+            #[test]
+            fn tables_follow_the_first_models_contigs() {
+                let setup = Setup::new(None);
+                let path = setup.path("promote.winnowr.json");
+                let mut promote = WinnowrModel::load(&path, NonZeroUsize::MIN).unwrap();
+                promote.info.contigs = vec!["chr1".to_string(), "chr2".to_string()];
+                promote.save(&path).unwrap();
+                let table = setup.path("out.tsv");
+                let extra = ["--pileup-out", table.as_str()];
+                let models = ["promote", "indel", "snp"];
+                run_on(&setup.score(&models, "scored.vcf.gz", &extra), 1).unwrap();
+                let text = String::from_utf8(setup.bytes("out.tsv")).unwrap();
+                let contigs: Vec<&str> = text
+                    .lines()
+                    .filter(|line| !line.starts_with('#') && !line.starts_with("chrom"))
+                    .map(|line| line.split('\t').next().unwrap())
+                    .collect();
+                assert_eq!(contigs, ["chr1", "chr1", "chr1", "chr2", "chr2", "chr2"], "{text}");
+            }
+
+            /// A table that cannot be written, or that would overwrite an input or another
+            /// output, or whose evidence no model uses, fails `score` before the VCF is written.
+            #[rstest]
+            #[case::strlen_unused(&["snp"], &["--strlen-out", "{dir}/s.tsv"], "--strlen-out: no model uses repeat-length features, so score does not measure them; measure them with `winnowr strlen`")]
+            #[case::pileup_unused(&["indel"], &["--pileup-out", "{dir}/p.tsv"], "--pileup-out: no model uses pileup features, so score does not measure them; measure them with `winnowr pileup`")]
+            #[case::same_tables(&["indel", "snp"], &["--strlen-out", "{dir}/t.tsv", "--pileup-out", "{dir}/t.tsv"], "--strlen-out and --pileup-out are the same file")]
+            #[case::table_is_the_output(&["indel"], &["--strlen-out", "{dir}/scored.vcf.gz"], "--output and --strlen-out are the same file")]
+            #[case::table_is_the_output_index(&["indel"], &["--strlen-out", "{dir}/scored.vcf.gz.tbi"], "the --output index and --strlen-out are the same file")]
+            #[case::table_is_the_vcf(&["indel"], &["--strlen-out", "{dir}/calls.vcf.gz"], "is the input VCF")]
+            #[case::table_is_the_reads_index(&["snp"], &["--pileup-out", "{dir}/reads.bam.bai"], "is the input alignments index")]
+            #[case::table_is_the_reference(&["indel"], &["--strlen-out", "{dir}/ref.fa"], "is the input reference")]
+            #[case::table_is_the_reads(&["snp"], &["--pileup-out", "{dir}/reads.bam"], "is the input alignments")]
+            #[case::table_is_a_model(&["indel", "snp"], &["--strlen-out", "{dir}/snp.winnowr.json"], "is the input model")]
+            #[case::missing_directory(&["indel"], &["--strlen-out", "{dir}/missing/s.tsv"], "the output directory")]
+            #[case::a_directory(&["indel"], &["--strlen-out", "{dir}/a-directory"], "/a-directory (of --strlen-out) is a directory")]
+            #[case::read_only(&["indel"], &["--strlen-out", "{dir}/read-only.tsv"], "/read-only.tsv (of --strlen-out) cannot be written: its file is not writable")]
+            #[case::read_only_directory(&["snp"], &["--pileup-out", "{dir}/read-only/p.tsv"], "/read-only/p.tsv (of --pileup-out) cannot be written: its directory is not writable")]
+            #[case::unsearchable_directory(&["snp"], &["--pileup-out", "{dir}/write-only/p.tsv"], "/write-only/p.tsv (of --pileup-out) cannot be written: its directory is not writable and searchable")]
+            #[case::bgzf_to_a_device(&["snp"], &["--pileup-out", "{dir}/null.gz"], "/null.gz (of --pileup-out) cannot be written: cannot write a BGZF table")]
+            #[case::writable_in_read_only_directory(&["snp"], &["--pileup-out", "{dir}/read-only/writable.tsv"], "/read-only/writable.tsv (of --pileup-out) cannot be replaced: its directory is not writable")]
+            fn table_outputs_that_cannot_be_written_fail(
+                #[case] models: &[&str],
+                #[case] extra: &[&str],
+                #[case] expected: &str,
+            ) {
+                use std::os::unix::fs::PermissionsExt as _;
+                // Run as root, the modes do not restrict access: the read-only cases cannot fail.
+                if expected.contains("is not writable") && rustix::process::geteuid().is_root() {
+                    return;
+                }
+                let setup = Setup::new(None);
+                std::fs::create_dir(setup.dir.path().join("a-directory")).unwrap();
+                // A file the run cannot open for writing is left as it was.
+                let read_only = setup.dir.path().join("read-only.tsv");
+                std::fs::write(&read_only, "kept").unwrap();
+                std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o444))
+                    .unwrap();
+                let read_only_dir = setup.dir.path().join("read-only");
+                std::fs::create_dir(&read_only_dir).unwrap();
+                // A writable table in it cannot be replaced (the table is renamed into place).
+                std::fs::write(read_only_dir.join("writable.tsv"), "kept").unwrap();
+                std::fs::set_permissions(&read_only_dir, std::fs::Permissions::from_mode(0o555))
+                    .unwrap();
+                // A BGZF table cannot be written to a device.
+                std::os::unix::fs::symlink("/dev/null", setup.dir.path().join("null.gz")).unwrap();
+                // A directory that can be written but not searched cannot have a table made in it.
+                let write_only_dir = setup.dir.path().join("write-only");
+                std::fs::create_dir(&write_only_dir).unwrap();
+                std::fs::set_permissions(&write_only_dir, std::fs::Permissions::from_mode(0o200))
+                    .unwrap();
+                let files = setup.files();
+                let dir = setup.dir.path().display().to_string();
+                let extra: Vec<String> =
+                    extra.iter().map(|arg| arg.replace("{dir}", &dir)).collect();
+                let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+                let before = setup.bytes("calls.vcf.gz");
+                let error = run_on(&setup.score(models, "scored.vcf.gz", &extra), 1).unwrap_err();
+                assert!(format!("{error:#}").contains(expected), "{error:#}");
+                // Nothing is written, and nothing removed.
+                assert_eq!(setup.files(), files);
+                assert_eq!(setup.bytes("calls.vcf.gz"), before);
+                assert_eq!(setup.bytes("read-only.tsv"), b"kept");
+                assert_eq!(setup.bytes("read-only/writable.tsv"), b"kept");
+                // So the temporary directory can be removed.
+                for dir in [&read_only_dir, &write_only_dir] {
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+                }
+            }
+
+            /// A table that cannot be written while the promote model (which needs neither
+            /// evidence) scores fails `score`, writing no VCF. Its name is too long to create,
+            /// which the checks before the pass over the reads do not find.
+            #[test]
+            fn a_table_failing_while_models_score_fails_score() {
+                let setup = Setup::new(None);
+                let files = setup.files();
+                let table = setup.path(&format!("{}.tsv", "t".repeat(300)));
+                let extra = ["--strlen-out", table.as_str()];
+                let models = ["indel", "snp", "promote"];
+                let (result, logs) = run_logged(&setup.score(&models, "scored.vcf.gz", &extra), 4);
+                let error = format!("{:#}", result.unwrap_err());
+                assert!(error.contains("failed to create"), "{error}");
+                assert!(
+                    logs.iter().any(|log| log.contains("while scoring the models")),
+                    "{logs:?}"
+                );
+                assert_eq!(setup.files(), files);
+            }
+
+            /// With the alignments feature source, the pileup counted with the read annotations
+            /// is written as `pileup` writes it, whether the pileup reads alleles as the
+            /// annotations do (one pass) or not (a pass of its own).
+            #[rstest]
+            #[case::alike(None)]
+            #[case::not_alike(Some("mapq20,bq9,flank5"))]
+            fn the_alignments_source_writes_the_pileup_pileup_writes(
+                #[case] settings: Option<&str>,
+            ) {
+                let setup = AlignmentsModel::new();
+                let model_path = setup.path("reads.winnowr.json");
+                let mut model = WinnowrModel::load(&model_path, NonZeroUsize::MIN).unwrap();
+                if let Some(settings) = settings {
+                    model.info.pileup_settings = Some(settings.parse().unwrap());
+                    model.save(&model_path).unwrap();
+                }
+                let options = model.info.pileup_settings.unwrap();
+                let FeatureSource::VcfAlignments(annotations) = model.info.feature_source else {
+                    panic!("{} is not of the alignments source", model.info.feature_source);
+                };
+                // One pass reads both only when the pileup reads alleles as the annotations do.
+                assert_eq!(options.reads_alleles_as(&annotations), settings.is_none());
+                let written = setup.path("score.pileup.tsv");
+                setup
+                    .score(
+                        "scored.vcf.gz",
+                        &[
+                            &setup.reads().each_ref().map(String::as_str)[..],
+                            &["--pileup-out", &written],
+                        ]
+                        .concat(),
+                    )
+                    .unwrap();
+                let (vcf, expected) = (setup.path("default.vcf.gz"), setup.path("pileup.tsv"));
+                let settings = options.to_string();
+                let base = [
+                    "pileup",
+                    "--vcf",
+                    &vcf,
+                    "--regions",
+                    "chr1",
+                    "--settings",
+                    &settings,
+                    "-o",
+                    &expected,
+                ];
+                let reads = setup.reads();
+                let reads: Vec<&str> = reads.iter().map(String::as_str).collect();
+                run(&[&base[..], &reads].concat());
+                assert_eq!(std::fs::read(&written).unwrap(), std::fs::read(&expected).unwrap());
+            }
+        }
     }
 
     /// A training table's metadata: its sample, and its contigs with their lengths.
@@ -11531,6 +12139,55 @@ mod tests {
             let cli = parse(&args).unwrap();
             let error = dispatch(&cli.command, threads).unwrap_err().to_string();
             assert!(error.starts_with("the output directory"), "{}: {error}", args[0]);
+        }
+    }
+
+    /// A table `strlen` or `pileup` could not write (here, a writable file in a directory that
+    /// is not, which it would be renamed into) fails them before they read their inputs.
+    #[test]
+    fn tables_that_cannot_be_replaced_fail_before_any_work() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // Run as root, the modes do not restrict access.
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let read_only = dir.path().join("read-only");
+        std::fs::create_dir(&read_only).unwrap();
+        let table = read_only.join("t.tsv");
+        std::fs::write(&table, "kept").unwrap();
+        std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let output = table.display().to_string();
+        let threads = NonZeroUsize::new(1).unwrap();
+        for command in ["pileup", "strlen"] {
+            let args = [command, "--vcf", "v", "--alignments", "a", "--reference", "r", "-o"];
+            let cli = parse(&[&args[..], &[output.as_str()]].concat()).unwrap();
+            let error = dispatch(&cli.command, threads).unwrap_err().to_string();
+            let expected = format!(
+                "the output {output} (of --output) cannot be replaced: its directory is not writable"
+            );
+            assert!(error.starts_with(&expected), "{command}: {error}");
+        }
+        assert_eq!(std::fs::read(&table).unwrap(), b"kept");
+        std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A destination the table writer would refuse (here a BGZF table to a device) fails
+    /// `strlen` and `pileup` before their inputs are even opened.
+    #[test]
+    fn tables_the_writer_refuses_fail_before_any_work() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let null_gz = dir.path().join("null.gz");
+        std::os::unix::fs::symlink("/dev/null", &null_gz).unwrap();
+        let output = null_gz.display().to_string();
+        let threads = NonZeroUsize::new(1).unwrap();
+        for command in ["pileup", "strlen"] {
+            let args = [command, "--vcf", "v", "--alignments", "a", "--reference", "r", "-o"];
+            let cli = parse(&[&args[..], &[output.as_str()]].concat()).unwrap();
+            let error = format!("{:#}", dispatch(&cli.command, threads).unwrap_err());
+            let expected = format!("the output {output} (of --output) cannot be written: ");
+            assert!(error.starts_with(&expected), "{command}: {error}");
+            assert!(error.contains("cannot write a BGZF table"), "{command}: {error}");
         }
     }
 

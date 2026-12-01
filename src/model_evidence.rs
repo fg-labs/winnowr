@@ -15,14 +15,17 @@ use crate::alignment_provenance::{AlignmentProvenance, AlignmentTags};
 use crate::common::PhaseTimer;
 use crate::evidence::{Evidence, EvidenceInput, EvidenceTables, read_tables_checked};
 use crate::model::{ModelInfo, Predicting, WinnowrModel};
-use crate::pileup::{PileupOptions, PileupTables, measure_pileup};
+use crate::pileup::{PileupOptions, PileupRow, PileupTables, measure_pileup, write_pileup_table};
 use crate::pileup_features::add_pileup_features;
 use crate::policy::{
     CallKey, Decision, Policy, check_model_kinds, decide_model_calls, merge_decisions,
 };
 use crate::read_pass::ReadInputs;
 use crate::repeat_features::add_strlen_features;
-use crate::strlen::{StrlenOptions, StrlenRow, StrlenTables, measure_regions, sites_to_rows};
+use crate::strlen::{
+    StrlenOptions, StrlenRow, StrlenSite, StrlenTables, measure_regions, sites_to_rows,
+    write_strlen_table,
+};
 use crate::table::{FeatureTable, FeatureTableInfo};
 
 /// Checks that evidence measured with `measured` (from `source`) can feed a model trained on
@@ -204,6 +207,28 @@ pub fn check_supplied<E: ModelEvidence>(
     Ok(())
 }
 
+/// Checks that `score` is asked to write the evidence (to `output`, the option `--<name>-out`) only
+/// if a model uses it (`users`, see [`models_using`]): only then is it measured, with the models'
+/// settings.
+///
+/// # Errors
+///
+/// Returns an error if an output is given and no model uses the evidence.
+pub fn check_output_needed<E: ModelEvidence>(
+    users: &[String],
+    output: Option<&Path>,
+) -> Result<()> {
+    if users.is_empty() && output.is_some() {
+        bail!(
+            "--{name}-out: no model uses {}, so score does not measure them; measure them with \
+             `winnowr {name}`",
+            E::FEATURES,
+            name = E::NAME
+        );
+    }
+    Ok(())
+}
+
 /// The settings the evidence the models use must be measured with (`None` if no model uses it).
 ///
 /// # Errors
@@ -263,6 +288,85 @@ pub fn read_for_models<E: ModelEvidence>(
     Ok(Some(read))
 }
 
+/// Where `score --alignments` writes the evidence it measures, as `winnowr strlen` and `winnowr
+/// pileup` write it (`--strlen-out`, `--pileup-out`).
+pub struct EvidenceOutputs<'a> {
+    /// The strlen table to write, if any.
+    pub strlen: Option<&'a Path>,
+    /// The pileup table to write, if any.
+    pub pileup: Option<&'a Path>,
+    /// How the reads were aligned, recorded in the tables (as the standalone commands record it).
+    pub alignment: Option<&'a AlignmentProvenance>,
+    /// Checks that an output is none of the inputs still to be read, just before it is written.
+    pub check: &'a (dyn Fn(&Path) -> Result<()> + Sync),
+}
+
+/// The check of [`EvidenceOutputs::NONE`], which writes nothing to check.
+#[cfg(test)]
+fn nothing_to_check(_: &Path) -> Result<()> {
+    Ok(())
+}
+
+impl EvidenceOutputs<'_> {
+    /// No tables to write (for tests of measuring without them).
+    #[cfg(test)]
+    pub const NONE: EvidenceOutputs<'static> =
+        EvidenceOutputs { strlen: None, pileup: None, alignment: None, check: &nothing_to_check };
+
+    /// Writes the repeat-length `sites` measured with `options` to the strlen table, if one is
+    /// asked for.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the table's path is an input, or it cannot be written.
+    pub fn write_strlen(&self, sites: &[StrlenSite], options: StrlenOptions) -> Result<()> {
+        self.write(self.strlen, "repeat-length", |path| {
+            let n = write_strlen_table(path, sites, options, self.alignment)?;
+            Ok(format!("{n} sites measured with {options}"))
+        })
+    }
+
+    /// Writes the pileup `rows` counted with `options` to the pileup table, if one is asked for.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the table's path is an input, or it cannot be written.
+    pub fn write_pileup(&self, rows: &[PileupRow], options: PileupOptions) -> Result<()> {
+        self.write(self.pileup, "pileup", |path| {
+            let n = write_pileup_table(path, rows, options, self.alignment)?;
+            Ok(format!("{n} records counted with {options}"))
+        })
+    }
+
+    /// Checks `path` (if a table of `what` evidence is asked for) and writes it with `write`,
+    /// which says what it wrote, logging that and timing the write.
+    fn write<F: FnOnce(&Path) -> Result<String>>(
+        &self,
+        path: Option<&Path>,
+        what: &str,
+        write: F,
+    ) -> Result<()> {
+        let Some(path) = path else { return Ok(()) };
+        let mut timer = PhaseTimer::start();
+        (self.check)(path)?;
+        let written = write(path)?;
+        info!("Wrote {written} to {}", path.display());
+        timer.lap(format!("writing the {what} table"));
+        Ok(())
+    }
+}
+
+/// Fails if the pass over the reads has been stopped (by a failed model, or the caller), so that
+/// no table is written for a run that has already failed.
+fn check_not_stopped(inputs: &ReadInputs<'_>, path: Option<&Path>) -> Result<()> {
+    match path {
+        Some(path) if inputs.stopped() => {
+            bail!("not writing {}: the pass over the reads was stopped", path.display())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// What `score --alignments` measures: the reads, the settings and the contigs.
 pub struct Measuring<'a> {
     /// The calls, reads and reference.
@@ -273,6 +377,8 @@ pub struct Measuring<'a> {
     pub pileup: Option<PileupOptions>,
     /// The contigs to measure.
     pub contigs: &'a [String],
+    /// Where to write the evidence measured ([`EvidenceOutputs::NONE`]: nowhere).
+    pub outputs: &'a EvidenceOutputs<'a>,
 }
 
 impl Measuring<'_> {
@@ -287,30 +393,33 @@ impl Measuring<'_> {
 /// settings asked for.
 type Measured = (Option<Vec<StrlenRow>>, Option<PileupTables>);
 
-/// Measures the evidence of `strlen` and `pileup` settings from the reads, over `contigs`, on the
-/// current rayon pool.
+/// Measures the evidence of the `measure` settings from the reads (`inputs`, which may carry a
+/// stop flag), over its contigs, on the current rayon pool, writing it to the tables of its
+/// outputs (if any) as it is measured.
 ///
 /// # Errors
 ///
-/// Returns an error if the reads cannot be measured.
-fn measure_evidence(
-    inputs: &ReadInputs<'_>,
-    contigs: &[String],
-    strlen: Option<StrlenOptions>,
-    pileup: Option<PileupOptions>,
-) -> Result<Measured> {
-    let strlen_rows = strlen
+/// Returns an error if the reads cannot be measured or a table cannot be written.
+fn measure_evidence(inputs: &ReadInputs<'_>, measure: &Measuring<'_>) -> Result<Measured> {
+    let contigs = measure.contigs;
+    let strlen_rows = measure
+        .strlen
         .map(|options| {
             let sites = measure_regions(inputs, contigs, &options)?;
+            check_not_stopped(inputs, measure.outputs.strlen)?;
+            measure.outputs.write_strlen(&sites, options)?;
             let mut timer = PhaseTimer::start();
             let rows = sites_to_rows(&sites);
             timer.lap_in("measuring the repeat lengths", "building the rows");
             Ok::<_, anyhow::Error>(rows)
         })
         .transpose()?;
-    let pileup = pileup
+    let pileup = measure
+        .pileup
         .map(|options| {
             let rows = measure_pileup(inputs, contigs, &options)?;
+            check_not_stopped(inputs, measure.outputs.pileup)?;
+            measure.outputs.write_pileup(&rows, options)?;
             Ok::<_, anyhow::Error>(PileupTables::new(options, rows))
         })
         .transpose()?;
@@ -394,8 +503,7 @@ fn measure_and_decide_with(
         measure_while_scoring(table, models, policy, measure, timer, hooks)?
     } else {
         info!("Measuring the evidence from the reads on -t {threads}, then scoring");
-        let measured =
-            measure_evidence(measure.inputs, measure.contigs, measure.strlen, measure.pileup)?;
+        let measured = measure_evidence(measure.inputs, measure)?;
         let took = timer.lap_total("measuring the evidence from the reads");
         info!("The reads were measured in {took:.1?}");
         (vec![None; models.len()], join_evidence(table, measure, measured, timer)?)
@@ -581,8 +689,7 @@ fn measure_and_score_timed<C: Fn() -> Instant + Sync>(
                 if let Some(hook) = before_measuring {
                     hook(stop);
                 }
-                let measured =
-                    measure_evidence(&inputs, measure.contigs, measure.strlen, measure.pileup);
+                let measured = measure_evidence(&inputs, measure);
                 if measured.is_ok() {
                     failing.done();
                 }
@@ -1054,6 +1161,7 @@ mod tests {
                 strlen: None,
                 pileup: Some(PileupOptions::default()),
                 contigs: &contigs,
+                outputs: &EvidenceOutputs::NONE,
             };
             let policy = Policy::new(crate::rescore::Mode::Genotyper);
             measure_and_decide_with(Self::table(), models, &policy, &measuring, hooks)
@@ -1074,6 +1182,7 @@ mod tests {
                 strlen: None,
                 pileup: Some(PileupOptions::default()),
                 contigs: &contigs,
+                outputs: &EvidenceOutputs::NONE,
             };
             let policy = Policy::new(crate::rescore::Mode::Genotyper);
             let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
@@ -1139,6 +1248,88 @@ mod tests {
         done()
     }
 
+    /// Measuring with outputs writes the tables `write_strlen_table` and `write_pileup_table`
+    /// write of the same evidence, and returns the evidence measured without them.
+    #[test]
+    fn measuring_with_outputs_writes_the_tables_and_returns_the_same_evidence() {
+        let fixture = Fixture::new();
+        let inputs = fixture.inputs();
+        let contigs = ["chr1".to_string()];
+        let dir = tempfile::tempdir().unwrap();
+        let (strlen, pileup) = (dir.path().join("s.tsv.gz"), dir.path().join("p.tsv"));
+        let alignment = crate::testing::bwa_provenance("primary");
+        let checked = Mutex::new(Vec::new());
+        let check = |path: &Path| {
+            checked.lock().unwrap().push(path.to_path_buf());
+            Ok(())
+        };
+        let outputs = EvidenceOutputs {
+            strlen: Some(&strlen),
+            pileup: Some(&pileup),
+            alignment: Some(&alignment),
+            check: &check,
+        };
+        let measure = |outputs| Measuring {
+            inputs: &inputs,
+            strlen: Some(StrlenOptions::default()),
+            pileup: Some(PileupOptions::default()),
+            contigs: &contigs,
+            outputs,
+        };
+        let written = measure_evidence(&inputs, &measure(&outputs)).unwrap();
+        assert_eq!(written, measure_evidence(&inputs, &measure(&EvidenceOutputs::NONE)).unwrap());
+        assert_eq!(*checked.lock().unwrap(), [strlen.clone(), pileup.clone()]);
+        let (expected_strlen, expected_pileup) =
+            (dir.path().join("e.tsv.gz"), dir.path().join("e.tsv"));
+        let sites = measure_regions(&inputs, &contigs, &StrlenOptions::default()).unwrap();
+        crate::strlen::write_strlen_table(
+            &expected_strlen,
+            &sites,
+            StrlenOptions::default(),
+            Some(&alignment),
+        )
+        .unwrap();
+        let rows = measure_pileup(&inputs, &contigs, &PileupOptions::default()).unwrap();
+        write_pileup_table(&expected_pileup, &rows, PileupOptions::default(), Some(&alignment))
+            .unwrap();
+        let read = |path: &Path| std::fs::read(path).unwrap();
+        assert_eq!(read(&strlen), read(&expected_strlen));
+        assert_eq!(read(&pileup), read(&expected_pileup));
+    }
+
+    /// A table is not written once the pass over the reads has been stopped (a model failed), nor
+    /// when its check fails; a table not asked for is not written at all.
+    #[test]
+    fn tables_are_not_written_when_stopped_or_failing_their_check() {
+        let fixture = Fixture::new();
+        let dir = tempfile::tempdir().unwrap();
+        let (strlen, pileup) = (dir.path().join("s.tsv"), dir.path().join("p.tsv"));
+        let stop = AtomicBool::new(true);
+        let stopped = fixture.inputs().stopped_by_scoring(&stop);
+        let error = check_not_stopped(&stopped, Some(&strlen)).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            format!("not writing {}: the pass over the reads was stopped", strlen.display())
+        );
+        check_not_stopped(&stopped, None).unwrap();
+        check_not_stopped(&fixture.inputs(), Some(&strlen)).unwrap();
+        let fail = |_: &Path| -> Result<()> { bail!("an input") };
+        let outputs = EvidenceOutputs {
+            strlen: Some(&strlen),
+            pileup: Some(&pileup),
+            alignment: None,
+            check: &fail,
+        };
+        let options = (StrlenOptions::default(), PileupOptions::default());
+        assert_eq!(outputs.write_strlen(&[], options.0).unwrap_err().to_string(), "an input");
+        assert_eq!(outputs.write_pileup(&[], options.1).unwrap_err().to_string(), "an input");
+        assert!(!strlen.exists() && !pileup.exists());
+        let none = EvidenceOutputs { strlen: None, pileup: None, ..outputs };
+        none.write_strlen(&[], options.0).unwrap();
+        none.write_pileup(&[], options.1).unwrap();
+        EvidenceOutputs::NONE.write_strlen(&[], options.0).unwrap();
+    }
+
     /// `score --alignments` decides as `score --pileup` does with the same evidence measured
     /// beforehand, including which model's decision a call scored by two models keeps: the model
     /// that uses the evidence is first, though it scores after the one that does not. So it does
@@ -1179,6 +1370,7 @@ mod tests {
             strlen: None,
             pileup: Some(PileupOptions::default()),
             contigs: &contigs,
+            outputs: &EvidenceOutputs::NONE,
         };
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
         let matching = pool
@@ -1211,6 +1403,7 @@ mod tests {
             strlen: None,
             pileup: Some(PileupOptions::default()),
             contigs: &contigs,
+            outputs: &EvidenceOutputs::NONE,
         };
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
         let changed = pool.install(|| {
@@ -1325,6 +1518,7 @@ mod tests {
             strlen: None,
             pileup: Some(PileupOptions::default()),
             contigs: &contigs,
+            outputs: &EvidenceOutputs::NONE,
         };
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         let mut restorations = 0;
@@ -1368,6 +1562,7 @@ mod tests {
             strlen: None,
             pileup: Some(PileupOptions::default()),
             contigs: &contigs,
+            outputs: &EvidenceOutputs::NONE,
         };
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
         let error = pool
@@ -1560,6 +1755,7 @@ mod tests {
             strlen: None,
             pileup: Some(PileupOptions::default()),
             contigs: &regions,
+            outputs: &EvidenceOutputs::NONE,
         };
         let observer = work_observer::Observer::new(budget);
         let _registered = observer.register(inputs.vcf, &feature);

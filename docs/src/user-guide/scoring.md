@@ -64,7 +64,8 @@ measured, and otherwise `score` warns and drops indel calls at the model's thres
 below). A run of SNP models alone that withholds no actions reads no not-difficult regions unless a
 model uses them as a feature. Models with repeat-length or pileup features need `--strlen` or
 `--pileup` tables, or `--alignments` and `--reference` to measure the reads while scoring (see
-[Repeat-length features](repeat-length.md) and [Pileup features](pileup.md)).
+[Repeat-length features](repeat-length.md) and [Pileup features](pileup.md)), and can keep what it
+measured as tables (see [below](#keeping-the-evidence-measured-from-the-reads)).
 
 The models given to one run must share a feature source, which decides where the features of
 gVCF-mode annotations come from: models trained on `extract --feature-source vcf` or
@@ -80,6 +81,51 @@ the median depth of the sample's whole-genome calls, as `extract` or `score` log
 from another tool. Normalize as the models' training tables were: nothing records or checks the
 depth used, so a footprint VCF scored without `--dp-median` with models trained on whole-genome
 tables (or the reverse) is silently on a different depth scale.
+
+## Keeping the evidence measured from the reads
+
+With `--alignments`, `score` can also write what it measures as tables: `--strlen-out` writes the
+repeat-length evidence as a strlen table and `--pileup-out` the allele read counts as a pileup table
+(`.gz` or `.bgz` is BGZF-compressed). Each is the table `winnowr strlen` or `winnowr pileup` would
+write for the same VCF, reads and reference, over the models' contigs (in the first model's order),
+with the models' settings and the same `--alignment-tags`, including the `##alignment=` line they
+write (none with `--alignment-tags none`, or when the reads' alignment provenance is unknown):
+
+```console
+winnowr strlen --vcf sample.vcf.gz --alignments sample.cram --reference ref.fa \
+  --regions <the models' contigs> --reads <the models' read settings> -o sample.strlen.tsv.gz
+winnowr pileup --vcf sample.vcf.gz --alignments sample.cram --reference ref.fa \
+  --regions <the models' contigs> --settings <the models' pileup settings> -o sample.pileup.tsv.gz
+```
+
+So `extract --strlen` and `--pileup` read them unchanged, and so does `score --strlen` and
+`--pileup`, which then gives the VCF the streaming run gave, for models that do not need
+`--alignments` (of the `gvcf` and `vcf` feature sources: models of the `alignments` source always
+read the reads, which `--strlen` and `--pileup` cannot be given with). A pipeline thus keeps the
+tables without running `strlen` and `pileup` as commands of their own, though with models that use
+both repeat-length and pileup evidence, `score` reads the reads once for each, as those commands
+would. The options are independent. Each is an error unless a model uses its evidence, as only
+evidence a model uses is measured (with that model's settings): pass `--strlen-out` only with models
+with repeat-length features, and `--pileup-out` only with models with pileup features, and measure
+other evidence with `winnowr strlen` or `winnowr pileup`. Without either option, `score` writes no
+table and does no extra work.
+
+Each table is written as soon as its evidence is measured, within `-t` threads, before the models
+that need it score. Like the tables of `strlen` and `pileup`, a table to a regular file (or a path
+that does not exist yet) is written beside its path and renamed into place once complete, so a
+write that fails leaves the path as it was, and a symbolic link at the path is replaced, not written
+through; a table to standard output or error (`/dev/stdout`, `/dev/stderr`), a pipe or a device is
+written in place, uncompressed only, so a write that fails partway may already have delivered part
+of it. If `score` fails after a table is written, the
+table is complete but the run failed. Like `--output`, a table must not be one of `score`'s inputs or another of its outputs,
+and must be writable (with its directory, which must also be searchable, for a regular file or a
+path that does not exist yet) and be a destination `strlen` and `pileup` accept (not a BGZF path
+to a pipe or device, nor a descriptor of a regular file but standard output or error), all checked
+before the reads are measured. As `strlen` and `pileup` do, a
+run that writes a table fails if the reads' alignment provenance or their raw `@PG`/`@SQ` header
+records changed between when `score` read their header and when it reads the reads (without the
+options, that is a warning unless `--strict-provenance`; other header records are not compared, and
+with `--alignment-tags none` nothing is checked); the other provenance checks are unchanged.
 
 ## Modes
 
