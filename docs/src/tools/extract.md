@@ -8,7 +8,9 @@ labels](../user-guide/classes-and-labels.md).
 When the VCF lacks the raw annotations (its header does not declare them, or none of its records
 has RAW_MQandDP), they come from the gVCF (`--gvcf`): each call takes them from the gVCF variant
 site at its position that has its alleles, or else from the first variant site at its position.
-Reference blocks carry no annotations and are skipped.
+Reference blocks carry no annotations and are skipped. The gVCF may be HaplotypeCaller's own, not
+reblocked: QUALapprox and VarDP are then computed as `ReblockGVCF -do-qual-approx` would, and the
+table records it (see [HaplotypeCaller's un-reblocked gVCF](../user-guide/feature-sources.md#haplotypecallers-un-reblocked-gvcf)).
 
 With `--alignments` (and `--reference`), these features are derived from the VCF's standard
 annotations and measured from the reads instead, and with `--feature-source vcf` from the VCF

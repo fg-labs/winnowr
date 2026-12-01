@@ -7,7 +7,7 @@ the models trained on it record it, and `score` takes it from the models.
 
 | source | the VCF needs | notes |
 |--------|---------------|-------|
-| `gvcf` (default) | FORMAT/GT; INFO/RAW_MQandDP, QUALapprox, VarDP and AS_RAW_MQ (e.g. kept from a reblocked `--dragen-mode` gVCF), or else the gVCF it was genotyped from (`--gvcf`) | `sor` from FORMAT/SB |
+| `gvcf` (default) | FORMAT/GT; INFO/RAW_MQandDP, QUALapprox, VarDP and AS_RAW_MQ (e.g. kept from a reblocked `--dragen-mode` gVCF), or else the gVCF it was genotyped from (`--gvcf`: reblocked, or [HaplotypeCaller's own](#haplotypecallers-un-reblocked-gvcf)) | `sor` from FORMAT/SB |
 | `alignments` (the default with `--alignments`) | FORMAT/GT, FORMAT/AD, FORMAT/PL, and FORMAT/SB or INFO/SOR | no gVCF; needs the reads (`--alignments`) and `--reference`, from which `mq`, `dp_norm` and `as_alt_frac` are measured; INFO/MQ is not read, and INFO/DP feeds only the `dp` feature |
 | `vcf` | FORMAT/GT, FORMAT/AD, FORMAT/PL, INFO/MQ, INFO/DP, and FORMAT/SB or INFO/SOR | no gVCF or reads; `as_alt_frac` is missing |
 
@@ -46,6 +46,88 @@ take the AD sum. INFO/QD is not read: GATK divides QUAL rather than PL\[0\], and
 Records that lack a field the header declares lose only the features read from it: without
 FORMAT/PL `qd` is missing, and without both FORMAT/SB and INFO/SOR `sor` is; `extract` and `score`
 count them in warnings.
+
+## HaplotypeCaller's un-reblocked gVCF
+
+The `--gvcf` of the `gvcf` source may be HaplotypeCaller's own gVCF, as it wrote it: a pipeline can
+give `extract` and `score` the VCF and that gVCF, with no ReblockGVCF run and no rewriting of the
+annotations. That gVCF has RAW_MQandDP and AS_RAW_MQ, but not QUALapprox or VarDP (which
+`ReblockGVCF -do-qual-approx` adds), and its AS_RAW_MQ has a value for every allele of the site,
+including those the genotype does not call. winnowr tells the two apart by the gVCF's header: one
+that declares neither QUALapprox nor VarDP is HaplotypeCaller's (ReblockGVCF always declares both),
+and has them computed for every site; one that declares both has them read. One that declares only
+one of them is an error, so a gVCF is never read at some sites and computed at others. Computing
+them needs FORMAT/GT, FORMAT/PL and FORMAT/AD, and one sample.
+
+At each variant site, winnowr computes what GATK 4.6's ReblockGVCF (`-do-qual-approx`, which reads
+FORMAT/PL rather than posteriors unless given `--posteriors-key`) writes, of any ploidy:
+
+- The site is a reference block, with no annotations, when the best genotype by FORMAT/PL (the
+  smallest PL; of tied genotypes, the first in the VCF order) calls no ALT allele other than `*`
+  (e.g. `0/0`), or calls `<NON_REF>`. So is a site without FORMAT/PL, with a missing value in it,
+  or with one of the wrong length, and a site without FORMAT/GT.
+- The call is HaplotypeCaller's genotype (FORMAT/GT); a genotype with a missing allele (e.g. `./1`
+  or `./.`) is re-genotyped as the best genotype by FORMAT/PL, as ReblockGVCF does. A call of no
+  ALT allele other than `*`, or of `<NON_REF>`, or of an allele the site does not have, is a
+  reference block.
+- ReblockGVCF keeps REF, the called alleles and `<NON_REF>`, and drops the other ALT alleles. When
+  it drops any, it re-genotypes the call from the FORMAT/PL of the kept alleles, and the site is a
+  reference block if that genotype is `0/0` or calls `<NON_REF>`.
+- QUALapprox is FORMAT/PL\[0\] when no allele is dropped, and otherwise FORMAT/PL\[0\] less the
+  smallest FORMAT/PL of the genotypes of the kept alleles.
+- VarDP is the FORMAT/AD of REF and the called alleles, summed; where that is zero (or the site has
+  no FORMAT/AD, or one with a missing value or of the wrong length), FORMAT/DP; where that is zero
+  or missing, INFO/DP, or 1 without it.
+- AS_RAW_MQ is cut to REF and the called alleles, so `as_alt_frac` and `n_alt` are of the called
+  alleles only (a called `*` included, as for a reblocked gVCF). Without one AS_RAW_MQ value per
+  allele of the site, `as_alt_frac` and `n_alt` are missing.
+- RAW_MQandDP is as HaplotypeCaller wrote it.
+
+`extract` and `score` count, in a warning, the calls at sites that are reference blocks (their
+annotations are missing, as they would be with the reblocked gVCF). The values are ReblockGVCF's
+everywhere but at:
+
+1. Calls ReblockGVCF re-genotypes: those whose alleles are not all in the best genotype by
+   FORMAT/PL (as `--dragen-mode` calls genotyped from their posteriors can be), which it calls as
+   that genotype. winnowr keeps HaplotypeCaller's genotype, the one a VCF made of the gVCF's
+   records carries. (GenotypeGVCFs re-genotypes from FORMAT/PL too, so a call of its VCF can have
+   other alleles than the gVCF site's genotype; it then takes the site's annotations, and is
+   counted in the warning about calls that took a site with other alleles.)
+2. Spanning deletions: ReblockGVCF drops a called `*` whose spanning deletion it did not output
+   (re-genotyping the call); winnowr keeps it, so QUALapprox, VarDP and `n_alt` count it.
+3. Sites without RAW_MQandDP: ReblockGVCF fills it in from INFO/MQ and INFO/DP; HaplotypeCaller
+   writes it at every variant site, and winnowr gives a site without it no annotations.
+
+A call matches a site in HaplotypeCaller's representation of its alleles, or in the trimmed one
+ReblockGVCF and GenotypeGVCFs write once they drop the uncalled alleles (e.g. `AT>A` of the site
+`ATT>A,AT` called `0/2`).
+
+The feature table records `gvcf_annotations: computed` (nothing when they were read), and a model
+records its training tables' (`mixed` when they differ, which `train` warns about). The feature
+source is `gvcf` either way, so a model trained on reblocked gVCFs scores calls with an
+un-reblocked gVCF, and the other way around. `score`, `evaluate` and `stratify` then warn once per
+run, naming the models trained on annotations obtained the other way, e.g.:
+
+```text
+models snp.winnowr.json, indel.winnowr.json were trained on gVCF annotations read from a reblocked
+gVCF, but those of this run's calls (sample.vcf.gz) are computed from HaplotypeCaller's raw gVCF;
+the values match except at calls ReblockGVCF re-genotypes, spanning deletions (`*`) it drops, and
+sites without RAW_MQandDP; retrain the models on tables whose annotations were obtained the same way
+to clear this warning
+```
+
+Models trained on tables extracted with HaplotypeCaller's gVCF record `computed`, so scoring with
+them and that gVCF does not warn. A model trained on both (`mixed`) is never warned about.
+`check-models` warns about a set of models some of which were trained on read annotations and some
+on computed ones. Expect the warning for models trained on tables whose annotations were rewritten
+from HaplotypeCaller's gVCF before winnowr read them (which record them as read). winnowr versions
+before this one refuse a model that records `gvcf_annotations`, and read such a table as one whose
+annotations were read.
+
+```console
+winnowr score --vcf sample.vcf.gz --gvcf sample.haplotypecaller.g.vcf.gz \
+  --models snp.winnowr.json indel.winnowr.json -o sample.winnowr.vcf.gz
+```
 
 ## Features measured from the reads
 

@@ -17,7 +17,7 @@ use rust_htslib::bcf::{IndexedReader, Read, Record};
 use crate::alleles::{Genotype, first_alt_index, variant_type_of};
 use crate::common::VariantType;
 use crate::evidence::Evidence as _;
-use crate::feature_source::FeatureSource;
+use crate::feature_source::{FeatureSource, GvcfAnnotations};
 use crate::gvcf::{
     RawAnnotation, check_gvcf_header, has_raw_annotations, matching_site, missing_raw_annotations,
     raw_annotation, read_gvcf_sites,
@@ -95,6 +95,17 @@ pub struct RawRecord {
     pub raw: RawAnnotation,
 }
 
+/// The records [`extract_raw_records`] reads, and how their raw annotations were obtained.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawRecords {
+    /// The records, in contig order, then VCF order within each contig.
+    pub records: Vec<RawRecord>,
+    /// Whether the gVCF source read the raw annotations or computed them from HaplotypeCaller's
+    /// un-reblocked gVCF (see [`crate::gvcf::check_gvcf_header`]); [`GvcfAnnotations::Read`] for
+    /// the other sources.
+    pub gvcf_annotations: GvcfAnnotations,
+}
+
 /// Where the raw annotations of the records come from: which [`FeatureSource`] their features
 /// are of, and its inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,7 +163,9 @@ impl Default for AnnotationInputs<'_> {
 ///
 /// With [`AnnotationInputs::Gvcf`], the raw annotations come from the VCF's own records when its
 /// header declares all of them (any gVCF is then not read, unless no record has them), and
-/// otherwise from the gVCF, joined by position. Records without them (no `RAW_MQandDP`, or no
+/// otherwise from the gVCF, joined by position: read from its sites, or, for HaplotypeCaller's
+/// un-reblocked gVCF, computed as ReblockGVCF would (see [`crate::gvcf::reblocked_annotation`]).
+/// Records without them (no `RAW_MQandDP`, or no
 /// gVCF site) get [`RawAnnotation::MISSING`]. With [`AnnotationInputs::Vcf`], they are derived
 /// from each record's standard annotations (see [`crate::vcf_source`]): the shared parts, and the
 /// mapping quality and depth from INFO/MQ and INFO/DP. With [`AnnotationInputs::VcfAlignments`]
@@ -183,7 +196,7 @@ pub fn extract_raw_records<P, S>(
     annotations: AnnotationInputs<'_>,
     contigs: &[S],
     before_gvcf: &dyn Fn(&Path) -> Result<()>,
-) -> Result<Vec<RawRecord>>
+) -> Result<RawRecords>
 where
     P: AsRef<Path>,
     S: AsRef<str> + Sync,
@@ -253,8 +266,9 @@ where
             gvcf.display()
         );
         before_gvcf(gvcf)?;
-        check_gvcf_header(open_indexed(gvcf)?.header(), gvcf, contigs)?;
-        annotation_source = AnnotationSource::RawFromGvcf(gvcf);
+        let computed = check_gvcf_header(open_indexed(gvcf)?.header(), gvcf, contigs)?;
+        log_computed(gvcf, computed);
+        annotation_source = AnnotationSource::RawFromGvcf(gvcf, computed);
         per_shard = read_shards(vcf, annotation_source, &shards)?;
     }
 
@@ -281,11 +295,13 @@ where
     }
 
     let (mut skipped, mut missing, mut other_alleles) = (0usize, 0usize, 0usize);
+    let mut reference_blocks = 0usize;
     let mut records = Vec::with_capacity(per_shard.iter().map(|c| c.records.len()).sum());
     for shard in per_shard {
         skipped += shard.skipped;
         missing += shard.missing_annotations;
         other_alleles += shard.other_alleles;
+        reference_blocks += shard.reference_blocks;
         records.extend(shard.records);
     }
     info!("Read {} records on {} contig(s)", records.len(), contigs.len());
@@ -310,7 +326,31 @@ where
              position, which has other alleles (no site there has theirs)"
         );
     }
-    Ok(records)
+    if reference_blocks > 0 {
+        warn!(
+            "{reference_blocks} records are at variant sites of HaplotypeCaller's gVCF that \
+             ReblockGVCF writes as reference blocks (e.g. their best genotype by FORMAT/PL calls \
+             no ALT allele, or calls <NON_REF>; see the feature sources guide), so their raw \
+             annotations are missing, as they would be with the reblocked gVCF"
+        );
+    }
+    let gvcf_annotations = match annotation_source {
+        AnnotationSource::RawFromGvcf(_, annotations) => annotations,
+        AnnotationSource::RawFromVcf | AnnotationSource::Derived(_) => GvcfAnnotations::Read,
+    };
+    Ok(RawRecords { records, gvcf_annotations })
+}
+
+/// Logs that the raw annotations of a gVCF are computed rather than read, when they are.
+fn log_computed(gvcf: &Path, annotations: GvcfAnnotations) {
+    if annotations == GvcfAnnotations::Computed {
+        info!(
+            "gVCF {} declares neither QUALapprox nor VarDP, as HaplotypeCaller's own gVCF does: \
+             computing them, and cutting AS_RAW_MQ to the called alleles, as ReblockGVCF \
+             -do-qual-approx would",
+            gvcf.display()
+        );
+    }
 }
 
 /// Warns about the VCF source's records that lack a field the header declares: FORMAT/PL (their
@@ -467,15 +507,16 @@ fn gvcf_annotation_source<'a, S: AsRef<str>>(
         }
         (false, Some(gvcf)) => {
             before_gvcf(gvcf)?;
-            check_gvcf_header(open_indexed(gvcf)?.header(), gvcf, contigs)?;
+            let annotations = check_gvcf_header(open_indexed(gvcf)?.header(), gvcf, contigs)?;
             info!("Reading the raw annotations from the gVCF {}", gvcf.display());
-            AnnotationSource::RawFromGvcf(gvcf)
+            log_computed(gvcf, annotations);
+            AnnotationSource::RawFromGvcf(gvcf, annotations)
         }
         (false, None) => bail!(
             "VCF {} lacks the INFO annotations {} and no gVCF was given: pass the gVCF the \
-             VCF was genotyped from (--gvcf), or a VCF that keeps the raw annotations of \
-             HaplotypeCaller's gVCF mode. To use VCFs without them, extract every training and \
-             evaluation table with --feature-source vcf (or --alignments and --reference, with \
+             VCF was genotyped from (--gvcf; HaplotypeCaller's own gVCF, or the gVCF ReblockGVCF \
+             made of it), or a VCF that keeps the raw annotations of HaplotypeCaller's gVCF \
+             mode. To use VCFs without them, extract every training and evaluation table with --feature-source vcf (or --alignments and --reference, with \
              the reads), and score with the models trained on those tables",
             vcf.display(),
             missing_raw_annotations(header).join(", ")
@@ -581,8 +622,8 @@ fn warn_undeclared_fields(
 enum AnnotationSource<'a> {
     /// The raw annotations of the VCF's own records (the gVCF feature source).
     RawFromVcf,
-    /// The raw annotations of the gVCF at this path (the gVCF feature source).
-    RawFromGvcf(&'a Path),
+    /// The raw annotations of the gVCF at this path (the gVCF feature source), read or computed.
+    RawFromGvcf(&'a Path, GvcfAnnotations),
     /// Derived from the VCF's standard annotations (see [`crate::vcf_source`]), with the mapping
     /// quality and depth from this source.
     Derived(MqSource),
@@ -605,7 +646,7 @@ impl AnnotationSource<'_> {
     fn missing(&self) -> Option<&'static str> {
         match self {
             AnnotationSource::RawFromVcf => Some("lack RAW_MQandDP (set to missing)"),
-            AnnotationSource::RawFromGvcf(_) => Some("had no gVCF annotations (set to missing)"),
+            AnnotationSource::RawFromGvcf(..) => Some("had no gVCF annotations (set to missing)"),
             AnnotationSource::Derived(MqSource::Info) => Some(
                 "lack INFO/MQ, or a positive INFO/DP (their mq, and without INFO/DP their \
                  dp_norm, is missing)",
@@ -622,6 +663,10 @@ struct ContigRecords {
     missing_annotations: usize,
     /// Records that took a gVCF site with other alleles (see [`matching_site`]).
     other_alleles: usize,
+    /// Records without annotations whose position has a variant site of HaplotypeCaller's gVCF
+    /// that ReblockGVCF writes as a reference block (see [`crate::gvcf::GvcfSites`]); not counted
+    /// in `missing_annotations`.
+    reference_blocks: usize,
 }
 
 /// Validates the sample count, contigs and genotype field of a VCF header.
@@ -688,6 +733,7 @@ fn read_shard(
     let mut fields = FieldReader::new();
     let mut records = Vec::new();
     let (mut skipped, mut missing_annotations, mut other_alleles) = (0, 0, 0);
+    let mut reference_blocks = 0;
     while has_records && let Some(read) = vcf.read(&mut record) {
         read.with_context(|| {
             format!("failed to read a record on {contig} from {}", vcf_path.display())
@@ -720,46 +766,61 @@ fn read_shard(
                 }
             }
             // Joined after the shards are read: the gVCF's sites, or the reads' sums.
-            AnnotationSource::RawFromGvcf(_) | AnnotationSource::Derived(MqSource::Reads) => {}
+            AnnotationSource::RawFromGvcf(..) | AnnotationSource::Derived(MqSource::Reads) => {}
         }
         records.push(raw);
     }
-    if let AnnotationSource::RawFromGvcf(gvcf_path) = source {
+    if let AnnotationSource::RawFromGvcf(gvcf_path, annotations) = source {
         let gvcf = reader(&mut readers.gvcf, gvcf_path)?;
-        (missing_annotations, other_alleles) =
-            join_gvcf_annotations(&mut records, gvcf, gvcf_path, contig)?;
+        let joined = join_gvcf_annotations(&mut records, gvcf, gvcf_path, contig, annotations)?;
+        (missing_annotations, other_alleles, reference_blocks) =
+            (joined.missing, joined.other_alleles, joined.reference_blocks);
     }
-    Ok(ContigRecords { records, skipped, missing_annotations, other_alleles })
+    Ok(ContigRecords { records, skipped, missing_annotations, other_alleles, reference_blocks })
+}
+
+/// How the records of a shard joined the gVCF's sites (see [`join_gvcf_annotations`]).
+struct GvcfJoin {
+    /// Records without a site (but those of `reference_blocks`).
+    missing: usize,
+    /// Records that took a site with other alleles.
+    other_alleles: usize,
+    /// Records without a site, at a variant site of HaplotypeCaller's gVCF that ReblockGVCF
+    /// writes as a reference block.
+    reference_blocks: usize,
 }
 
 /// Sets each record's raw annotations from the gVCF site at its position with its alleles (see
-/// [`matching_site`]), returning the number of records without a site, and the number that took
-/// a site with other alleles.
+/// [`matching_site`]), counting the records without a site and those that took a site with other
+/// alleles.
 fn join_gvcf_annotations(
     records: &mut [RawRecord],
     gvcf: &mut IndexedReader,
     gvcf_path: &Path,
     contig: &str,
-) -> Result<(usize, usize)> {
+    annotations: GvcfAnnotations,
+) -> Result<GvcfJoin> {
     // Only parse the gVCF sites that the VCF has calls at.
     let positions: HashSet<u64> = records.iter().map(|r| r.pos).collect();
-    let sites = read_gvcf_sites(gvcf, gvcf_path, contig, &positions)?;
-    let (mut missing, mut other_alleles) = (0, 0);
+    let sites = read_gvcf_sites(gvcf, gvcf_path, contig, &positions, annotations)?;
+    let mut join = GvcfJoin { missing: 0, other_alleles: 0, reference_blocks: 0 };
     for record in records {
         let site = sites
+            .sites
             .get(&record.pos)
             .and_then(|sites| matching_site(sites, &record.reference, &record.alts));
         match site {
             Some(site) => {
                 if !site.has_alleles(&record.reference, &record.alts) {
-                    other_alleles += 1;
+                    join.other_alleles += 1;
                 }
                 record.raw = site.annotation;
             }
-            None => missing += 1,
+            None if sites.reference_blocks.contains(&record.pos) => join.reference_blocks += 1,
+            None => join.missing += 1,
         }
     }
-    Ok((missing, other_alleles))
+    Ok(join)
 }
 
 /// Reads one record's raw values, or `None` if it is neither a SNP nor an indel. With `derive`
@@ -854,7 +915,8 @@ mod tests {
     use super::*;
     use crate::read_annotations::MapqSums;
     use crate::testing::{
-        CALL_FIELDS, DEFAULT_MODE_FIELDS, RAW_FIELDS, vcf_header, write_indexed_vcf,
+        CALL_FIELDS, DEFAULT_MODE_FIELDS, GVCF_FIELDS, RAW_FIELDS, UNREBLOCKED_FIELDS, vcf_header,
+        write_indexed_vcf,
     };
 
     /// Turns a space-separated record into a VCF line.
@@ -878,11 +940,6 @@ mod tests {
         assert!(value.is_nan(), "{what}: expected NaN, got {value}");
     }
 
-    const GVCF_FIELDS: &str = "\
-##ALT=<ID=NON_REF,Description=\"Any other allele\">
-##INFO=<ID=END,Number=1,Type=Integer,Description=\"End of the block\">
-";
-
     const VCF_WITH_RAW: [&str; 6] = [
         "chr1 100 . A C 50.5 PASS DP=30;MQRankSum=0.5;ReadPosRankSum=-1.5;BaseQRankSum=2;RAW_MQandDP=54000,30;QUALapprox=60;VarDP=15;AS_RAW_MQ=27000|27000;DRAGstrInfo=1,5;ExcessHet=3.01 GT:GQ:AD:SB:PL 0|1:99:15,15:7,8,9,6:60,0,70",
         "chr1 200 . AT A . LowQual;RefCall DP=10 GT:AD 1/1:.,4",
@@ -894,6 +951,7 @@ mod tests {
 
     fn extract(vcf: &Path, gvcf: Option<&Path>, contigs: &[&str]) -> Result<Vec<RawRecord>> {
         extract_raw_records(vcf, AnnotationInputs::Gvcf(gvcf), contigs, &|_| Ok(()))
+            .map(|read| read.records)
     }
 
     #[test]
@@ -1297,7 +1355,7 @@ mod tests {
         );
         let read = read_shards(
             &vcf,
-            AnnotationSource::RawFromGvcf(&gvcf),
+            AnnotationSource::RawFromGvcf(&gvcf, GvcfAnnotations::Read),
             &[ContigShard { index: 0, contig: "chr1", start: 0, end: None }],
         )
         .unwrap()
@@ -1342,11 +1400,203 @@ mod tests {
         assert_nan(records[1].raw.raw_mq, "raw_mq of a record without it");
     }
 
+    /// A site of HaplotypeCaller's own gVCF, `0/2` with ALT 1 uncalled (QUALapprox 220, VarDP 15,
+    /// AS_RAW_MQ 28800 and 25200 by GATK 4.6.2's ReblockGVCF).
+    const UNREBLOCKED_SITE: &str = "chr1 100 . A T,C,<NON_REF> 60 . AS_RAW_MQ=28800.00|3600.00|25200.00|0.00;DP=16;RAW_MQandDP=57600,16 GT:AD:DP:PL 0/2:8,1,7,0:16:220,90,400,0,150,230,300,420,260,700";
+
+    fn extract_with_annotations(vcf: &Path, gvcf: &Path) -> RawRecords {
+        extract_raw_records(vcf, AnnotationInputs::Gvcf(Some(gvcf)), &["chr1"], &|_| Ok(()))
+            .unwrap()
+    }
+
+    /// The raw annotations of HaplotypeCaller's own gVCF are computed as ReblockGVCF would, for a
+    /// VCF without them and for a VCF that declares them but has none (the gVCF fallback), and
+    /// the records say so; a reblocked gVCF's are read.
+    #[test]
+    fn computes_the_annotations_of_haplotype_callers_own_gvcf() {
+        let dir = TempDir::new().unwrap();
+        let gvcf = write_vcf(
+            &dir,
+            "raw.g.vcf.gz",
+            &[CALL_FIELDS, UNREBLOCKED_FIELDS, GVCF_FIELDS],
+            &["S1"],
+            &[UNREBLOCKED_SITE],
+        );
+        let call = ["chr1 100 . A C 50 PASS . GT 0/1"];
+        let without = write_vcf(&dir, "in.vcf.gz", &[CALL_FIELDS], &["S1"], &call);
+        let declaring = write_vcf(&dir, "decl.vcf.gz", &[CALL_FIELDS, RAW_FIELDS], &["S1"], &call);
+        for vcf in [&without, &declaring] {
+            let read = extract_with_annotations(vcf, &gvcf);
+            assert_eq!(read.gvcf_annotations, GvcfAnnotations::Computed);
+            let raw = read.records[0].raw;
+            assert_eq!(
+                [
+                    raw.raw_mq,
+                    raw.raw_dp,
+                    raw.qual_approx,
+                    raw.var_dp,
+                    raw.as_mq_ref,
+                    raw.as_mq_alt,
+                    raw.n_alt
+                ],
+                [57600.0, 16.0, 220.0, 15.0, 28800.0, 25200.0, 1.0]
+            );
+        }
+        let reblocked = write_vcf(
+            &dir,
+            "reblocked.g.vcf.gz",
+            &[CALL_FIELDS, RAW_FIELDS, GVCF_FIELDS],
+            &["S1"],
+            &[
+                "chr1 100 . A C,<NON_REF> 60 . RAW_MQandDP=57600,16;QUALapprox=220;VarDP=15;AS_RAW_MQ=28800|25200|0 GT 0/1",
+            ],
+        );
+        let read = extract_with_annotations(&without, &reblocked);
+        assert_eq!(read.gvcf_annotations, GvcfAnnotations::Read);
+        assert_eq!(read.records[0].raw.qual_approx, 220.0);
+    }
+
+    /// A call takes the computed site at its position that has its alleles, written as in the gVCF
+    /// or trimmed as ReblockGVCF and GenotypeGVCFs write them, without counting as taking a site
+    /// with other alleles.
+    #[test]
+    fn calls_match_computed_sites_in_either_form() {
+        let dir = TempDir::new().unwrap();
+        let sites = [
+            "chr1 100 . A T,<NON_REF> 60 . AS_RAW_MQ=100|200|0;DP=10;RAW_MQandDP=300,10 GT:AD:DP:PL 0/1:5,5,0:10:90,0,80,100,90,200",
+            "chr1 100 . ATT A,AT,<NON_REF> 60 . AS_RAW_MQ=1|2|3|0;DP=10;RAW_MQandDP=999,10 GT:AD:DP:PL 0/2:5,1,4,0:10:180,60,300,0,120,250,330,400,380,690",
+        ];
+        let gvcf = write_vcf(
+            &dir,
+            "raw.g.vcf.gz",
+            &[CALL_FIELDS, UNREBLOCKED_FIELDS, GVCF_FIELDS],
+            &["S1"],
+            &sites,
+        );
+        let calls = [
+            "chr1 100 . A T 50 PASS . GT 0/1",
+            "chr1 100 . AT A 50 PASS . GT 0/1",
+            "chr1 100 . ATT AT 50 PASS . GT 0/1",
+        ];
+        let vcf = write_vcf(&dir, "in.vcf.gz", &[CALL_FIELDS], &["S1"], &calls);
+        let read = read_shards(
+            &vcf,
+            AnnotationSource::RawFromGvcf(&gvcf, GvcfAnnotations::Computed),
+            &[ContigShard { index: 0, contig: "chr1", start: 0, end: None }],
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        assert_eq!((read.missing_annotations, read.other_alleles), (0, 0));
+        let raw_mq: Vec<f64> = read.records.iter().map(|record| record.raw.raw_mq).collect();
+        assert_eq!(raw_mq, [300.0, 999.0, 999.0]);
+        // The second site's ALT 1 (`A`) is not called, so a call of it is of other alleles.
+        let other = write_vcf(
+            &dir,
+            "other.vcf.gz",
+            &[CALL_FIELDS],
+            &["S1"],
+            &["chr1 100 . ATT A 50 PASS . GT 0/1"],
+        );
+        let read = read_shards(
+            &other,
+            AnnotationSource::RawFromGvcf(&gvcf, GvcfAnnotations::Computed),
+            &[ContigShard { index: 0, contig: "chr1", start: 0, end: None }],
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        assert_eq!(read.other_alleles, 1);
+    }
+
+    /// A gVCF must be either HaplotypeCaller's (neither QUALapprox nor VarDP) or reblocked (both),
+    /// and to compute the annotations it needs one sample, FORMAT/GT, FORMAT/PL and FORMAT/AD.
+    #[test]
+    fn rejects_gvcfs_whose_annotations_cannot_be_read_or_computed() {
+        let dir = TempDir::new().unwrap();
+        let vcf = write_vcf(
+            &dir,
+            "in.vcf.gz",
+            &[CALL_FIELDS],
+            &["S1"],
+            &["chr1 100 . A C 50 PASS . GT 0/1"],
+        );
+        let only_qual = format!(
+            "{UNREBLOCKED_FIELDS}##INFO=<ID=QUALapprox,Number=1,Type=Integer,Description=\"Q\">\n"
+        );
+        let gvcf =
+            write_vcf(&dir, "q.g.vcf.gz", &[CALL_FIELDS, &only_qual, GVCF_FIELDS], &["S1"], &[]);
+        let message = error(&vcf, Some(&gvcf), &["chr1"]);
+        assert!(
+            message.ends_with(
+                "declares QUALapprox but not VarDP: it is neither HaplotypeCaller's gVCF (which \
+                 has neither) nor one from ReblockGVCF -do-qual-approx (which has both)"
+            ),
+            "{message}"
+        );
+
+        let two = write_vcf(
+            &dir,
+            "two.g.vcf.gz",
+            &[CALL_FIELDS, UNREBLOCKED_FIELDS, GVCF_FIELDS],
+            &["S1", "S2"],
+            &[],
+        );
+        let message = error(&vcf, Some(&two), &["chr1"]);
+        assert!(message.ends_with("but it has 2 samples: it must have exactly one"), "{message}");
+
+        let no_pl_fields = CALL_FIELDS.replace(
+            "##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Phred likelihoods\">\n",
+            "",
+        );
+        let no_pl = write_vcf(
+            &dir,
+            "nopl.g.vcf.gz",
+            &[&no_pl_fields, UNREBLOCKED_FIELDS, GVCF_FIELDS],
+            &["S1"],
+            &[],
+        );
+        let message = error(&vcf, Some(&no_pl), &["chr1"]);
+        assert!(message.ends_with("but it does not declare FORMAT/PL"), "{message}");
+
+        let only_var_dp = format!(
+            "{UNREBLOCKED_FIELDS}##INFO=<ID=VarDP,Number=1,Type=Integer,Description=\"V\">\n"
+        );
+        let var_dp =
+            write_vcf(&dir, "v.g.vcf.gz", &[CALL_FIELDS, &only_var_dp, GVCF_FIELDS], &["S1"], &[]);
+        let message = error(&vcf, Some(&var_dp), &["chr1"]);
+        assert!(message.contains("declares VarDP but not QUALapprox"), "{message}");
+
+        let no_ad_gt_fields = CALL_FIELDS
+            .replace("##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Allele depths\">\n", "")
+            .replace("##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n", "");
+        let no_ad_gt = write_vcf(
+            &dir,
+            "noad.g.vcf.gz",
+            &[&no_ad_gt_fields, UNREBLOCKED_FIELDS, GVCF_FIELDS],
+            &["S1"],
+            &[],
+        );
+        let message = error(&vcf, Some(&no_ad_gt), &["chr1"]);
+        assert!(message.ends_with("but it does not declare FORMAT/GT, FORMAT/AD"), "{message}");
+
+        let no_as = UNREBLOCKED_FIELDS.replace(
+            "##INFO=<ID=AS_RAW_MQ,Number=1,Type=String,Description=\"Allele-specific raw MQ\">\n",
+            "",
+        );
+        let no_as =
+            write_vcf(&dir, "noas.g.vcf.gz", &[CALL_FIELDS, &no_as, GVCF_FIELDS], &["S1"], &[]);
+        let message = error(&vcf, Some(&no_as), &["chr1"]);
+        // Only the annotation both kinds of gVCF need is named.
+        assert!(message.contains("lacks the INFO annotations AS_RAW_MQ, which"), "{message}");
+    }
+
     /// The fields of a VCF the VCF feature source reads.
     const VCF_SOURCE: [&str; 3] = [CALL_FIELDS, DEFAULT_MODE_FIELDS, ""];
 
     fn extract_vcf_source(vcf: &Path, contigs: &[&str]) -> Result<Vec<RawRecord>> {
         extract_raw_records(vcf, AnnotationInputs::Vcf, contigs, &|_| Ok(()))
+            .map(|read| read.records)
     }
 
     #[test]
@@ -1602,6 +1852,7 @@ mod tests {
             &["chr1"],
             &|_| Ok(()),
         )
+        .map(|read| read.records)
     }
 
     /// The sums of `n_reads` reads of MAPQ `mapq`, `n_ref` of them with the reference allele and

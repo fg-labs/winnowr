@@ -247,14 +247,19 @@ fn derive_annotation(
 /// ReblockGVCF's VarDP (see [`called_variant_depth`]).
 #[must_use]
 pub fn with_info_depths(annotation: RawAnnotation, info_mq: f64, info_dp: f64) -> RawAnnotation {
-    let var_dp = if annotation.var_dp != 0.0 {
-        annotation.var_dp
-    } else if info_dp.is_nan() {
-        1.0
-    } else {
-        info_dp
-    };
+    let var_dp = replace_zero_var_dp(annotation.var_dp, info_dp);
     RawAnnotation { raw_mq: info_mq * info_mq * info_dp, raw_dp: info_dp, var_dp, ..annotation }
+}
+
+/// ReblockGVCF's VarDP from `QualByDepth.getDepth`'s depth: a zero depth is replaced with INFO/DP,
+/// or 1 when the record has none (a zero INFO/DP is kept), to keep QD finite.
+#[must_use]
+pub fn replace_zero_var_dp(depth: f64, info_dp: f64) -> f64 {
+    match depth {
+        depth if depth != 0.0 => depth,
+        _ if info_dp.is_nan() => 1.0,
+        _ => info_dp,
+    }
 }
 
 /// ReblockGVCF's VarDP of a single-sample call before its zero depth is replaced (with INFO/DP, or

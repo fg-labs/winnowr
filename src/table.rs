@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::alignment_provenance::AlignmentProvenance;
 use crate::common::{PhaseTimer, VariantType};
-use crate::feature_source::FeatureSource;
+use crate::feature_source::{FeatureSource, GvcfAnnotations};
 use crate::features::{DerivedFeatures, DpNormDivisor, region_feature};
 use crate::neighbourhood::NEIGHBOURHOOD_FEATURES;
 use crate::pileup::PileupOptions;
@@ -174,6 +174,16 @@ pub struct FeatureTableInfo {
     /// tables that record none are of the gVCF source.
     #[serde(default, skip_serializing_if = "FeatureSource::is_default")]
     pub feature_source: FeatureSource,
+    /// Whether the gVCF source's QUALapprox, VarDP and per-allele AS_RAW_MQ were read, or computed
+    /// from HaplotypeCaller's un-reblocked gVCF (see [`GvcfAnnotations`]). Not written when read,
+    /// so that such tables are as before. Never [`GvcfAnnotations::Mixed`], which only a model's
+    /// training tables can be: a table recording it is not read.
+    #[serde(
+        default,
+        skip_serializing_if = "GvcfAnnotations::is_default",
+        deserialize_with = "table_gvcf_annotations"
+    )]
+    pub gvcf_annotations: GvcfAnnotations,
     /// How the sample's reads were aligned (see [`crate::alignment_provenance`]): from its
     /// evidence tables, its reads' header or `--alignment-tags`. `None` when unknown, not written
     /// then, so that such tables are as before.
@@ -183,6 +193,19 @@ pub struct FeatureTableInfo {
     /// written before digests were recorded, not written then, so that such tables are as before.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub region_digests: BTreeMap<String, RegionDigest>,
+}
+
+/// Reads a table's [`GvcfAnnotations`], refusing [`GvcfAnnotations::Mixed`]: one table's
+/// annotations come from one VCF or gVCF, so they are read or computed.
+fn table_gvcf_annotations<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<GvcfAnnotations, D::Error> {
+    match GvcfAnnotations::deserialize(deserializer)? {
+        GvcfAnnotations::Mixed => Err(serde::de::Error::custom(
+            "a feature table's gvcf_annotations are read or computed, not mixed",
+        )),
+        annotations => Ok(annotations),
+    }
 }
 
 /// The part of the genome a restricted table's calls and truth FN counts are of.
@@ -1333,6 +1356,23 @@ mod tests {
         let unknown = json.replace(r#""feature_source":"vcf""#, r#""feature_source":"bam""#);
         let error = serde_json::from_str::<FeatureTableInfo>(&unknown).unwrap_err().to_string();
         assert!(error.contains("unknown feature source 'bam'"), "{error}");
+    }
+
+    /// Read gVCF annotations are not written, so that such tables are as before; computed ones
+    /// round trip.
+    #[test]
+    fn computed_gvcf_annotations_are_recorded() {
+        let read = info_with_divisor(None);
+        let json = serde_json::to_string(&read).unwrap();
+        assert!(!json.contains("gvcf_annotations"), "{json}");
+        let computed = FeatureTableInfo { gvcf_annotations: GvcfAnnotations::Computed, ..read };
+        let json = serde_json::to_string(&computed).unwrap();
+        assert!(json.contains(r#""gvcf_annotations":"computed""#), "{json}");
+        assert_eq!(serde_json::from_str::<FeatureTableInfo>(&json).unwrap(), computed);
+        let mixed =
+            json.replace(r#""gvcf_annotations":"computed""#, r#""gvcf_annotations":"mixed""#);
+        let error = serde_json::from_str::<FeatureTableInfo>(&mixed).unwrap_err().to_string();
+        assert!(error.contains("are read or computed, not mixed"), "{error}");
     }
 
     /// A table without region digests is written as before they were recorded; with them, it

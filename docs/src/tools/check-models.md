@@ -73,9 +73,10 @@ winnowr check-models --models snp.winnowr.json indel.winnowr.json --vcf sample.v
 winnowr check-models --models snp.winnowr.json indel.winnowr.json --alignments sample.cram
 ```
 
-Without `--json`, it prints a line per model (its task and variant type, feature source, what it
-needs and the regions it uses) on standard output, and each problem on standard error as
-`error: [check] message` or `warning: [check] message`.
+Without `--json`, it prints a line per model (its task and variant type, feature source, with
+`(computed annotations)` or `(mixed annotations)` after it for a model whose gVCF annotations were
+not read, what it needs and the regions it uses) on standard output, and each problem on standard
+error as `error: [check] message` or `warning: [check] message`.
 
 ## Checks
 
@@ -92,6 +93,7 @@ know.
 | `reference_differs` | error | the models record different lengths of a contig |
 | `reference_mismatch` | error | a model's contigs are missing from, or of other lengths in, `--reference` or `--vcf` |
 | `feature_source_differs` | error | the models' features come from different feature sources (read settings included) |
+| `gvcf_annotations_differ` | warning | some `gvcf`-source models were trained on read gVCF annotations and some on computed ones (`gvcf_annotations`, `mixed` models aside; see [HaplotypeCaller's un-reblocked gVCF](../user-guide/feature-sources.md#haplotypecallers-un-reblocked-gvcf)), so `score` warns about some of them whatever gVCF it is given |
 | `strlen_settings_differ` | error | the models need repeat-length evidence measured with different settings |
 | `pileup_settings_differ` | error | the models need pileup evidence measured with different settings |
 | `region_missing` | error | a region a model uses has no `--regions` BED and none beside the models; the message names the directories looked in |
@@ -153,6 +155,7 @@ those two keys; a readable one also has:
 | `policy_region_digests` | the digest of each region BED of the policy it records (`train --policy-regions`): `{}` if none |
 | `training_samples` | the training samples |
 | `feature_source` | `gvcf`, `vcf`, or `alignments:` and the read settings (e.g. `alignments:mapq20,bq10,flank5`, with `,maxreadsN` when the depth cap is not 600) |
+| `gvcf_annotations` | `computed` or `mixed` when its training tables' gVCF annotations were computed from HaplotypeCaller's un-reblocked gVCF (all or some of them); absent when read |
 | `alignment_settings` | the read settings of the `alignments` source (`feature_source` without `alignments:`), else `null` |
 | `strlen_settings` | the read settings its repeat-length evidence must be measured with (the legacy `mapq0,flank2` for a model that records none), or `null` |
 | `pileup_settings` | the settings its pileup evidence must be measured with, or `null` |
@@ -161,14 +164,14 @@ those two keys; a readable one also has:
 | `alignment` | how its training reads were aligned, as an object of tags, or `null` if it records none |
 
 `set` has `contigs` (the first model's), `reference_contigs` (the models', merged: `null` if any
-model records none, or two models record different lengths of a contig), `region_names`
-(any model's), `feature_source`, `alignment_settings`, `strlen_settings`, `pileup_settings`,
-`needs` (what any model needs) and `not_difficult_regions`: their `name`, whether an indel
-genotype model `used` them, whether `--regions` `given` them, the digest the models record of them
-as a feature and, when `used`, for the policy (`recorded`, `null` if none does or they differ),
-and the BED used (`path`, given or found beside
-the models, or `null`); and `alignment`, the models'
-alignment provenance (`null` if a model records none, or two record different provenance).
+model records none, or two models record different lengths of a contig), `region_names` (any
+model's), `feature_source`, `gvcf_annotations` (the `gvcf`-source models', `mixed` when they differ;
+absent when read), `alignment_settings`, `strlen_settings`, `pileup_settings`, `needs` (what any
+model needs) and `not_difficult_regions`: their `name`, whether an indel genotype model `used` them,
+whether `--regions` `given` them, the digest the models record of them as a feature and, when
+`used`, for the policy (`recorded`, `null` if none does or they differ), and the BED used (`path`,
+given or found beside the models, or `null`); and `alignment`, the models' alignment provenance
+(`null` if a model records none, or two record different provenance).
 
 ## Options
 

@@ -11,7 +11,7 @@ use crate::labels::{HappyPassOnly, attach_labels, check_label_join, read_happy_l
 use crate::pileup::PileupTables;
 use crate::pileup_features::add_pileup_features;
 use crate::promote_labels::{attach_promote_labels, read_truth_variants};
-use crate::raw_records::{AnnotationInputs, extract_raw_records};
+use crate::raw_records::{AnnotationInputs, RawRecords, extract_raw_records};
 use crate::regions::RegionSet;
 use crate::repeat_features::add_strlen_features;
 use crate::strlen::StrlenTables;
@@ -139,7 +139,8 @@ pub fn build_feature_table<S: AsRef<str> + Sync>(
         }
         Ok(())
     };
-    let records = extract_raw_records(vcf, inputs.annotations, contigs, &before_gvcf)?;
+    let RawRecords { records, gvcf_annotations } =
+        extract_raw_records(vcf, inputs.annotations, contigs, &before_gvcf)?;
     timer.lap("reading the calls");
     let labels = inputs.truth.happy.map(|happy| read_happy_labels(happy, contigs)).transpose()?;
     if labels.is_some() {
@@ -160,6 +161,7 @@ pub fn build_feature_table<S: AsRef<str> + Sync>(
         dp_norm_divisor: Some(derived.dp_norm_divisor),
         restricted_to: None,
         feature_source: inputs.annotations.feature_source(),
+        gvcf_annotations,
         alignment: inputs.alignment.cloned(),
         region_digests: inputs
             .regions
@@ -221,7 +223,9 @@ mod tests {
     use super::*;
     use crate::features::DpNormDivisor;
     use crate::regions::{NamedBed, read_region_sets};
-    use crate::testing::{CALL_FIELDS, RAW_FIELDS, vcf_header, write_indexed_vcf};
+    use crate::testing::{
+        CALL_FIELDS, GVCF_FIELDS, RAW_FIELDS, UNREBLOCKED_FIELDS, vcf_header, write_indexed_vcf,
+    };
 
     fn write_vcf(dir: &TempDir, samples: &[&str], records: &[&str]) -> PathBuf {
         let lines: Vec<String> = records.iter().map(|r| r.replace(' ', "\t")).collect();
@@ -702,5 +706,216 @@ mod tests {
         let message =
             table.info().fn_count(crate::common::VariantType::Indel).unwrap_err().to_string();
         assert_eq!(message, "the feature table for S has no indel FN count");
+    }
+
+    /// The FORMAT fields of a reblocked gVCF's records besides [`CALL_FIELDS`].
+    const GVCF_DEPTHS: &str = "\
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read depth\">
+##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"Minimum depth of the block\">
+";
+
+    /// The other annotations ReblockGVCF -do-qual-approx adds.
+    const REBLOCKED_FIELDS: &str = "\
+##INFO=<ID=AS_QUALapprox,Number=1,Type=String,Description=\"Allele-specific QUALapprox\">
+##INFO=<ID=AS_VarDP,Number=1,Type=String,Description=\"Allele-specific VarDP\">
+##INFO=<ID=RAW_GT_COUNT,Number=3,Type=Integer,Description=\"Genotype counts\">
+";
+
+    /// Sites of a HaplotypeCaller gVCF, one per case of the ReblockGVCF computation (see
+    /// [`crate::gvcf::reblocked_annotation`]).
+    const UNREBLOCKED: [&str; 27] = [
+        "chr1 100 . A C,<NON_REF> 50 . AS_RAW_MQ=36000.00|32400.00|0.00;DP=19;RAW_MQandDP=68400,19 GT:AD:DP:GQ:PL:SB 0/1:10,9,0:19:99:250,0,300,280,327,607:5,5,4,5",
+        "chr1 200 . G T,C,<NON_REF> 60 . AS_RAW_MQ=28800.00|3600.00|25200.00|0.00;DP=16;RAW_MQandDP=57600,16 GT:AD:DP:GQ:PL:SB 0/2:8,1,7,0:16:90:220,90,400,0,150,230,300,420,260,700:4,4,4,4",
+        "chr1 300 . C A,T,<NON_REF> 70 . AS_RAW_MQ=3600.00|21600.00|25200.00|0.00;DP=14;RAW_MQandDP=50400,14 GT:AD:DP:GQ:PL:SB 1/2:1,6,7,0:14:80:500,200,300,210,0,350,600,320,400,800:1,0,6,7",
+        "chr1 400 . ATT A,AT,<NON_REF> 80 . AS_RAW_MQ=36000.00|7200.00|21600.00|0.00;DP=18;RAW_MQandDP=64800,18 GT:AD:DP:GQ:PL:SB 0/2:10,2,6,0:18:70:180,60,300,0,120,250,330,400,380,690:5,5,3,5",
+        "chr1 500 . T G,C,<NON_REF> 90 . AS_RAW_MQ=0.00|7200.00|39600.00|0.00;DP=13;RAW_MQandDP=46800,13 GT:AD:DP:GQ:PL:SB 2/2:0,2,11,0:13:30:400,300,350,410,320,0,500,450,480,600:0,0,6,7",
+        "chr1 600 . G A,<NON_REF> 0 . AS_RAW_MQ=32400.00|3600.00|0.00;DP=10;RAW_MQandDP=36000,10 GT:AD:DP:GQ:PL:SB 0/0:9,1,0:10:20:0,20,300,27,310,330:5,4,1,0",
+        "chr1 700 . A G,<NON_REF> 3 . AS_RAW_MQ=25200.00|10800.00|0.00;DP=10;RAW_MQandDP=36000,10 GT:AD:DP:GQ:PL:SB 0/1:7,3,0:10:3:0,3,200,21,210,231:4,3,2,1",
+        "chr1 800 . C T,<NON_REF> 40 . AS_RAW_MQ=0.00|0.00|0.00;DP=12;RAW_MQandDP=43200,12 GT:AD:DP:GQ:PL:SB 0/1:0,0,3:12:40:40,0,90,50,95,140:0,0,0,0",
+        "chr1 900 . G A,C,<NON_REF> 45 . AS_RAW_MQ=21600.00|18000.00|3600.00|0.00;DP=11;RAW_MQandDP=39600,11 GT:AD:DP:GQ:PL:SB 0/1:6,5,0,0:11:50:140,0,170,155,180,330,170,190,335,350:3,3,2,3",
+        "chr1 1000 . CA C,<NON_REF> 55 . AS_RAW_MQ=25200.00|18000.00|0.00;DP=12;RAW_MQandDP=43200,12 GT:AD:DP:GQ:PL:SB 0/1:7,5,0:12:99:200,0,260,221,275,496:4,3,2,3",
+        "chr1 1100 . T TA,<NON_REF> 65 . AS_RAW_MQ=7200.00|36000.00|0.00 GT:AD:DP:GQ:PL:SB 1/1:2,10,0:12:30:300,30,0,306,36,342:1,1,5,5",
+        "chr1 1200 . T A,G,<NON_REF> 60 . AS_RAW_MQ=3600.00|10800.00|28800.00|0.00;DP=12;RAW_MQandDP=43200,12 GT:AD:DP:GQ:PL:SB 2/2:1,3,8,0:12:10:300,200,250,60,0,10,310,260,70,400:1,0,5,6",
+        "chr1 1300 . C T,<NON_REF> 40 . AS_RAW_MQ=0.00|0.00|0.00;DP=15;RAW_MQandDP=54000,15 GT:AD:DP:GQ:PL:SB 0/1:0,0,0:7:40:40,0,90,50,95,140:0,0,0,0",
+        "chr1 1310 . A G,<NON_REF> 40 . AS_RAW_MQ=0.00|0.00|0.00;DP=15;RAW_MQandDP=54000,15 GT:AD:DP:GQ:PL:SB 0/1:0,0,0:.:40:40,0,90,50,95,140:0,0,0,0",
+        "chr1 1398 . GTT G,<NON_REF> 50 . AS_RAW_MQ=21600.00|21600.00|0.00;DP=12;RAW_MQandDP=43200,12 GT:AD:DP:GQ:PL:SB 0/1:6,6,0:12:99:200,0,210,218,228,446:3,3,3,3",
+        "chr1 1400 . T *,C,<NON_REF> 50 . AS_RAW_MQ=3600.00|18000.00|18000.00|0.00;DP=11;RAW_MQandDP=39600,11 GT:AD:DP:GQ:PL:SB 1/2:1,5,5,0:11:60:300,150,160,140,0,170,320,180,190,400:1,0,5,5",
+        "chr1 1500 . C T,G,<NON_REF> 60 . AS_RAW_MQ=7200.00|32400.00|3600.00|0.00;DP=12;RAW_MQandDP=43200,12 GT:AD:DP:GQ:PL:SB 1:2,9,1,0:12:99:200,0,150,220:1,1,4,5",
+        "chr1 1600 . T G,A,<NON_REF> 60 . AS_RAW_MQ=3600.00|28800.00|7200.00|0.00;DP=12;RAW_MQandDP=43200,12 GT:AD:DP:GQ:PL:SB 1/1/1:1,8,2,0:11:39:225,137,262,30,44,57,0,68,207,318,100,319,169,40,64,242,274,100,143,106:0,1,4,6",
+        "chr1 1700 . T *,A,<NON_REF> 50 . AS_RAW_MQ=3600.00|18000.00|18000.00|0.00;DP=11;RAW_MQandDP=39600,11 GT:AD:DP:GQ:PL:SB 1/2:1,5,5,0:11:60:300,150,160,140,0,170,320,180,190,400:1,0,5,5",
+        "chr1 1800 . C T,<NON_REF> 30 . AS_RAW_MQ=7200.00|25200.00|0.00;DP=9;RAW_MQandDP=32400,9 GT:AD:DP:GQ:PL:SB 1/1:2,7,0:9:5:90,5,0,96,10,100:1,1,3,4",
+        "chr1 1900 . C A,<NON_REF> 50 . AS_RAW_MQ=18000.00|18000.00|0.00;DP=10;RAW_MQandDP=36000,10 GT:AD:DP:GQ:PL:SB 0/1:5,5,0:10:10:50,10,200,0,60,300:2,3,2,3",
+        "chr1 1910 . G T,C,<NON_REF> 60 . AS_RAW_MQ=7200.00|7200.00|21600.00|0.00;DP=10;RAW_MQandDP=36000,10 GT:AD:DP:GQ:PL:SB 2/2:2,2,6,0:10:5:5,50,60,30,0,10,200,210,220,400:1,1,3,3",
+        "chr1 1920 . C A,T,<NON_REF> 60 . AS_RAW_MQ=3600.00|10800.00|21600.00|0.00;DP=10;RAW_MQandDP=36000,10 GT:AD:DP:GQ:PL:SB 2/2:1,3,6,0:10:5:300,200,250,60,0,10,310,260,5,400:1,0,3,3",
+        "chr1 1930 . C A,<NON_REF> 50 . AS_RAW_MQ=18000.00|18000.00|0.00;DP=10;RAW_MQandDP=36000,10 GT:AD:DP:GQ:PL:SB ./.:5,5,0:10:99:200,0,250,220,260,480:2,3,2,3",
+        "chr1 1940 . G A,<NON_REF> 50 . AS_RAW_MQ=18000.00|18000.00|0.00;DP=10;RAW_MQandDP=36000,10 GT:AD:DP:GQ:PL:SB ./1:5,5,0:10:99:200,0,250,220,260,480:2,3,2,3",
+        "chr1 1950 . T G,C,<NON_REF> 60 . AS_RAW_MQ=7200.00|14400.00|14400.00|0.00;DP=10;RAW_MQandDP=36000,10 GT:AD:DP:GQ:PL:SB 0/2:2,4,4,0:10:10:200,0,250,10,150,300,220,260,320,500:1,1,4,4",
+        "chr1 1960 . T A,G,<NON_REF> 60 . AS_RAW_MQ=3600.00|10800.00|28800.00|0.00;DP=12;RAW_MQandDP=43200,12 GT:AD:DP:GQ:PL:SB 2/2:1,3,8,0:12:10:300,200,250,60,0,10,10,260,70,400:1,0,5,6",
+    ];
+
+    /// The gVCF that GATK 4.6.2's `ReblockGVCF -do-qual-approx` wrote of [`UNREBLOCKED`] (with a
+    /// reference made for it).
+    const REBLOCKED: [&str; 28] = [
+        "chr1 100 . A C,<NON_REF> 50 . AS_QUALapprox=|250|0;AS_RAW_MQ=36000.00|32400.00|0.00;AS_VarDP=10|9|0;DP=19;QUALapprox=250;RAW_GT_COUNT=0,1,0;RAW_MQandDP=68400,19;VarDP=19 GT:AD:DP:GQ:PL:SB 0/1:10,9,0:19:99:250,0,300,280,327,607:5,5,4,5",
+        "chr1 200 . G C,<NON_REF> 60 . AS_QUALapprox=|220|0;AS_RAW_MQ=28800.00|25200.00|0.00;AS_VarDP=8|7|0;DP=16;QUALapprox=220;RAW_GT_COUNT=0,1,0;RAW_MQandDP=57600,16;VarDP=15 GT:AD:DP:GQ:PL:SB 0/1:8,7,0:16:99:220,0,230,300,260,700:4,4,4,4",
+        "chr1 300 . C A,T,<NON_REF> 70 . AS_QUALapprox=|300|290|0;AS_RAW_MQ=3600.00|21600.00|25200.00|0.00;AS_VarDP=1|6|7|0;DP=14;QUALapprox=500;RAW_GT_COUNT=0,0,1;RAW_MQandDP=50400,14;VarDP=14 GT:AD:DP:GQ:PL:SB 1/2:1,6,7,0:14:80:500,200,300,210,0,350,600,320,400,800:1,0,6,7",
+        "chr1 400 . AT A,<NON_REF> 80 . AS_QUALapprox=|180|0;AS_RAW_MQ=36000.00|21600.00|0.00;AS_VarDP=10|6|0;DP=18;QUALapprox=180;RAW_GT_COUNT=0,1,0;RAW_MQandDP=64800,18;VarDP=16 GT:AD:DP:GQ:PL:SB 0/1:10,6,0:18:99:180,0,250,330,380,690:5,5,3,5",
+        "chr1 402 . T <NON_REF> . . END=402 GT:DP:GQ:MIN_DP:PL 0/0:18:0:18:0,0,240",
+        "chr1 500 . T C,<NON_REF> 90 . AS_QUALapprox=|400|0;AS_RAW_MQ=0.00|39600.00|0.00;AS_VarDP=0|11|0;DP=13;QUALapprox=400;RAW_GT_COUNT=0,0,1;RAW_MQandDP=46800,13;VarDP=11 GT:AD:DP:GQ:PL:SB 1/1:0,11,0:13:99:400,410,0,500,480,600:0,0,6,7",
+        "chr1 600 . G <NON_REF> . . END=600 GT:DP:GQ:MIN_DP:PL 0/0:10:20:10:0,20,300",
+        "chr1 700 . A <NON_REF> . . END=700 GT:DP:GQ:MIN_DP:PL 0/0:10:3:10:0,3,200",
+        "chr1 800 . C T,<NON_REF> 40 . AS_QUALapprox=|40|0;AS_RAW_MQ=0.00|0.00|0.00;AS_VarDP=0|0|0;DP=12;QUALapprox=40;RAW_GT_COUNT=0,1,0;RAW_MQandDP=43200,12;VarDP=12 GT:AD:DP:GQ:PL:SB 0/1:0,0,0:9:40:40,0,90,50,95,140:0,0,0,0",
+        "chr1 900 . G A,<NON_REF> 45 . AS_QUALapprox=|140|0;AS_RAW_MQ=21600.00|18000.00|0.00;AS_VarDP=6|5|0;DP=11;QUALapprox=140;RAW_GT_COUNT=0,1,0;RAW_MQandDP=39600,11;VarDP=11 GT:AD:DP:GQ:PL:SB 0/1:6,5,0:11:99:140,0,170,170,190,350:3,3,2,3",
+        "chr1 1000 . CA C,<NON_REF> 55 . AS_QUALapprox=|200|0;AS_RAW_MQ=25200.00|18000.00|0.00;AS_VarDP=7|5|0;DP=12;QUALapprox=200;RAW_GT_COUNT=0,1,0;RAW_MQandDP=43200,12;VarDP=12 GT:AD:DP:GQ:PL:SB 0/1:7,5,0:12:99:200,0,260,221,275,496:4,3,2,3",
+        "chr1 1100 . T TA,<NON_REF> 65 . AS_QUALapprox=|300|0;AS_RAW_MQ=7200.00|36000.00|0.00;AS_VarDP=2|10|0;QUALapprox=300;RAW_GT_COUNT=0,0,1;RAW_MQandDP=0,0;VarDP=12 GT:AD:DP:GQ:PL:SB 1/1:2,10,0:12:30:300,30,0,306,36,342:1,1,5,5",
+        "chr1 1200 . T G,<NON_REF> 60 . AS_QUALapprox=|290|0;AS_RAW_MQ=3600.00|28800.00|0.00;AS_VarDP=1|8|0;DP=12;QUALapprox=290;RAW_GT_COUNT=0,0,1;RAW_MQandDP=43200,12;VarDP=9 GT:AD:DP:GQ:PL:SB 1/1:1,8,0:12:50:290,50,0,300,60,390:1,0,5,6",
+        "chr1 1300 . C T,<NON_REF> 40 . AS_QUALapprox=|40|0;AS_RAW_MQ=0.00|0.00|0.00;AS_VarDP=0|0|0;DP=15;QUALapprox=40;RAW_GT_COUNT=0,1,0;RAW_MQandDP=54000,15;VarDP=7 GT:AD:DP:GQ:PL:SB 0/1:0,0,0:7:40:40,0,90,50,95,140:0,0,0,0",
+        "chr1 1310 . A G,<NON_REF> 40 . AS_QUALapprox=|40|0;AS_RAW_MQ=0.00|0.00|0.00;AS_VarDP=0|0|0;DP=15;QUALapprox=40;RAW_GT_COUNT=0,1,0;RAW_MQandDP=54000,15;VarDP=15 GT:AD:GQ:PL:SB 0/1:0,0,0:40:40,0,90,50,95,140:0,0,0,0",
+        "chr1 1398 . GTT G,<NON_REF> 50 . AS_QUALapprox=|200|0;AS_RAW_MQ=21600.00|21600.00|0.00;AS_VarDP=6|6|0;DP=12;QUALapprox=200;RAW_GT_COUNT=0,1,0;RAW_MQandDP=43200,12;VarDP=12 GT:AD:DP:GQ:PL:SB 0/1:6,6,0:12:99:200,0,210,218,228,446:3,3,3,3",
+        "chr1 1400 . T *,C,<NON_REF> 50 . AS_QUALapprox=|0|160|0;AS_RAW_MQ=3600.00|18000.00|18000.00|0.00;AS_VarDP=1|5|5|0;DP=11;QUALapprox=300;RAW_GT_COUNT=0,0,1;RAW_MQandDP=39600,11;VarDP=11 GT:AD:DP:GQ:PL:SB 1/2:1,5,5,0:11:60:300,150,160,140,0,170,320,180,190,400:1,0,5,5",
+        "chr1 1500 . C T,<NON_REF> 60 . AS_QUALapprox=|200|0;AS_RAW_MQ=7200.00|32400.00|0.00;AS_VarDP=2|9|0;DP=12;QUALapprox=200;RAW_GT_COUNT=0,0,1;RAW_MQandDP=43200,12;VarDP=11 GT:AD:DP:GQ:PL:SB 1:2,9,0:12:99:200,0,220:1,1,4,5",
+        "chr1 1600 . T G,<NON_REF> 60 . AS_QUALapprox=|195|0;AS_RAW_MQ=3600.00|28800.00|0.00;AS_VarDP=1|8|0;DP=12;QUALapprox=195;RAW_GT_COUNT=0,0,1;RAW_MQandDP=43200,12;VarDP=9 GT:AD:DP:GQ:PL:SB 1/1/1:1,8,0:11:70:195,107,232,0,70,289,139,244,70,76:0,1,4,6",
+        "chr1 1700 . T A,<NON_REF> 50 . AS_QUALapprox=|160|0;AS_RAW_MQ=3600.00|18000.00|0.00;AS_VarDP=1|5|0;DP=11;QUALapprox=160;RAW_GT_COUNT=0,1,0;RAW_MQandDP=39600,11;VarDP=6 GT:AD:DP:GQ:PL:SB 0/1:1,5,0:11:30:160,0,30,180,50,260:1,0,5,5",
+        "chr1 1800 . C T,<NON_REF> 30 . AS_QUALapprox=|90|0;AS_RAW_MQ=7200.00|25200.00|0.00;AS_VarDP=2|7|0;DP=9;QUALapprox=90;RAW_GT_COUNT=0,0,1;RAW_MQandDP=32400,9;VarDP=9 GT:AD:DP:GQ:PL:SB 1/1:2,7,0:9:5:90,5,0,96,10,100:1,1,3,4",
+        "chr1 1900 . C <NON_REF> . . END=1900 GT:DP:GQ:MIN_DP:PL 0/0:10:0:10:0,0,0",
+        "chr1 1910 . G <NON_REF> . . END=1910 GT:DP:GQ:MIN_DP:PL 0/0:10:0:10:0,0,0",
+        "chr1 1920 . C <NON_REF> . . END=1920 GT:DP:GQ:MIN_DP:PL 0/0:10:0:10:0,0,0",
+        "chr1 1930 . C A,<NON_REF> 50 . AS_QUALapprox=|200|0;AS_RAW_MQ=18000.00|18000.00|0.00;AS_VarDP=5|5|0;DP=10;QUALapprox=200;RAW_GT_COUNT=0,1,0;RAW_MQandDP=36000,10;VarDP=10 GT:AD:DP:GQ:PL:SB 0/1:5,5,0:10:99:200,0,250,220,260,480:2,3,2,3",
+        "chr1 1940 . G A,<NON_REF> 50 . AS_QUALapprox=|200|0;AS_RAW_MQ=18000.00|18000.00|0.00;AS_VarDP=5|5|0;DP=10;QUALapprox=200;RAW_GT_COUNT=0,1,0;RAW_MQandDP=36000,10;VarDP=10 GT:AD:DP:GQ:PL:SB 0/1:5,5,0:10:99:200,0,250,220,260,480:2,3,2,3",
+        "chr1 1950 . T G,<NON_REF> 60 . AS_QUALapprox=|200|0;AS_RAW_MQ=7200.00|14400.00|0.00;AS_VarDP=2|4|0;DP=10;QUALapprox=200;RAW_GT_COUNT=0,1,0;RAW_MQandDP=36000,10;VarDP=6 GT:AD:DP:GQ:PL:SB 0/1:2,4,0:10:99:200,0,250,220,260,500:1,1,4,4",
+        "chr1 1960 . T G,<NON_REF> 60 . AS_QUALapprox=|290|0;AS_RAW_MQ=3600.00|28800.00|0.00;AS_VarDP=1|8|0;DP=12;QUALapprox=290;RAW_GT_COUNT=0,0,1;RAW_MQandDP=43200,12;VarDP=9 GT:AD:DP:GQ:PL:SB 1/1:1,8,0:12:0:290,50,0,0,60,390:1,0,5,6",
+    ];
+
+    /// The calls of the gVCF sites, as a VCF made of the gVCF's records keeps them (e.g. with
+    /// `bcftools view --trim-alt-alleles`: the called alleles, untrimmed).
+    const CALLS: [&str; 26] = [
+        "chr1 100 . A C 50 PASS . GT 0/1",
+        "chr1 200 . G C 60 PASS . GT 0/1",
+        "chr1 300 . C A,T 70 PASS . GT 1/2",
+        "chr1 400 . ATT AT 80 PASS . GT 0/1",
+        "chr1 500 . T C 90 PASS . GT 1/1",
+        "chr1 700 . A G 3 PASS . GT 0/1",
+        "chr1 800 . C T 40 PASS . GT 0/1",
+        "chr1 900 . G A 45 PASS . GT 0/1",
+        "chr1 1000 . CA C 55 PASS . GT 0/1",
+        "chr1 1100 . T TA 65 PASS . GT 1/1",
+        "chr1 1200 . T G 60 PASS . GT 1/1",
+        "chr1 1300 . C T 40 PASS . GT 0/1",
+        "chr1 1310 . A G 40 PASS . GT 0/1",
+        "chr1 1398 . GTT G 50 PASS . GT 0/1",
+        "chr1 1400 . T *,C 50 PASS . GT 1/2",
+        "chr1 1500 . C T 60 PASS . GT 1",
+        "chr1 1600 . T G 60 PASS . GT 1/1/1",
+        "chr1 1700 . T *,A 50 PASS . GT 1/2",
+        "chr1 1800 . C T 30 PASS . GT 1/1",
+        "chr1 1900 . C A 50 PASS . GT 0/1",
+        "chr1 1910 . G C 60 PASS . GT 1/1",
+        "chr1 1920 . C T 60 PASS . GT 1/1",
+        "chr1 1930 . C A 50 PASS . GT ./.",
+        "chr1 1940 . G A 50 PASS . GT ./1",
+        "chr1 1950 . T C 60 PASS . GT 0/1",
+        "chr1 1960 . T G 60 PASS . GT 1/1",
+    ];
+
+    /// The columns of the gVCF source's annotations: the raw annotations, and the features of
+    /// them.
+    const GVCF_FEATURES: [&str; 11] = [
+        "raw_mq",
+        "raw_dp",
+        "qual_approx",
+        "var_dp",
+        "as_mq_ref",
+        "as_mq_alt",
+        "mq",
+        "dp_norm",
+        "qd",
+        "as_alt_frac",
+        "n_alt",
+    ];
+
+    /// The acceptance test of #65: the features winnowr builds from HaplotypeCaller's own gVCF are
+    /// those it builds from the gVCF ReblockGVCF made of it, but at the calls whose genotype or
+    /// alleles ReblockGVCF changes or whose missing RAW_MQandDP it fills in, and the table records
+    /// that they were computed.
+    #[test]
+    fn features_from_an_unreblocked_gvcf_are_those_of_the_reblocked_gvcf() {
+        let dir = TempDir::new().unwrap();
+        let tabs = |records: &[&str]| -> Vec<String> {
+            records.iter().map(|record| record.replace(' ', "\t")).collect()
+        };
+        let write = |name: &str, fields: &[&str], records: &[&str]| {
+            let lines = tabs(records);
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            write_indexed_vcf(dir.path(), name, &vcf_header(fields, &["S1"]), &lines)
+        };
+        let vcf = write("calls.vcf.gz", &[CALL_FIELDS], &CALLS);
+        let unreblocked =
+            write("raw.g.vcf.gz", &[CALL_FIELDS, GVCF_FIELDS, UNREBLOCKED_FIELDS], &UNREBLOCKED);
+        let reblocked = write(
+            "reblocked.g.vcf.gz",
+            &[CALL_FIELDS, GVCF_FIELDS, RAW_FIELDS, REBLOCKED_FIELDS, GVCF_DEPTHS],
+            &REBLOCKED,
+        );
+        let summary = VcfSummary::read(&vcf).unwrap();
+        // A given depth median, so that dp_norm does not depend on the calls that differ.
+        let table = |gvcf: &Path| {
+            let inputs = TableInputs {
+                annotations: AnnotationInputs::Gvcf(Some(gvcf)),
+                dp_median: Some(10.0),
+                ..TableInputs::default()
+            };
+            build_feature_table("S1", &vcf, &["chr1"], &summary, &inputs).unwrap()
+        };
+        let (computed, read) = (table(&unreblocked), table(&reblocked));
+        assert_eq!(
+            computed.info().gvcf_annotations,
+            crate::feature_source::GvcfAnnotations::Computed
+        );
+        assert_eq!(read.info().gvcf_annotations, crate::feature_source::GvcfAnnotations::Read);
+        assert_eq!(computed.num_rows(), CALLS.len());
+
+        // Every other column is the VCF's, so the same.
+        for name in read.column_names() {
+            if !GVCF_FEATURES.contains(&name) {
+                let (a, b) =
+                    (computed.batch().column_by_name(name), read.batch().column_by_name(name));
+                assert_eq!(a.map(|c| c.to_data()), b.map(|c| c.to_data()), "{name}");
+            }
+        }
+        let positions = read.i64_column("pos").unwrap();
+        let same = |a: f64, b: f64| (a.is_nan() && b.is_nan()) || (a - b).abs() < 1e-12;
+        for feature in GVCF_FEATURES {
+            let (a, b) = (computed.f64_column(feature).unwrap(), read.f64_column(feature).unwrap());
+            for ((&pos, &a), &b) in positions.iter().zip(a.iter()).zip(b.iter()) {
+                // The documented differences: at 1100 ReblockGVCF filled in the RAW_MQandDP
+                // HaplotypeCaller did not write, at 1700 it dropped the `*` whose spanning
+                // deletion it did not output, and at 1950 it re-genotyped 0/2 as 0/1, as the
+                // alleles of 0/2 are not all in the best genotype by FORMAT/PL.
+                if ![1100, 1700, 1950].contains(&pos) {
+                    assert!(same(a, b), "{feature} at {pos}: computed {a}, reblocked {b}");
+                }
+            }
+        }
+        let row = |pos: i64| positions.iter().position(|&p| p == pos).unwrap();
+        let qd = |table: &FeatureTable, pos: i64| table.f64_column("qd").unwrap()[row(pos)];
+        let n_alt = |table: &FeatureTable, pos: i64| table.f64_column("n_alt").unwrap()[row(pos)];
+        // Sites ReblockGVCF writes as reference blocks have no annotations either way: 600 (0/0),
+        // 700 (best genotype 0/0), 1900 (best genotype calls <NON_REF>), 1910 and 1920 (with
+        // ALT 1 dropped, the best genotype is 0/0, or calls <NON_REF>).
+        for pos in [600, 700, 1900, 1910, 1920] {
+            if positions.contains(&pos) {
+                assert!(qd(&computed, pos).is_nan() && qd(&read, pos).is_nan(), "{pos}");
+            }
+        }
+        // No-calls ReblockGVCF re-genotypes as 0/1: QUALapprox 200 over VarDP 10.
+        assert_eq!((qd(&computed, 1930), qd(&computed, 1940)), (20.0, 20.0));
+        // No RAW_MQandDP, so no annotations.
+        assert!(qd(&computed, 1100).is_nan());
+        assert_eq!(qd(&read, 1100), 25.0);
+        // The `*` is kept: QUALapprox PL[0] 300 over VarDP 11, with two ALTs.
+        assert_eq!((qd(&computed, 1700), n_alt(&computed, 1700)), (300.0 / 11.0, 2.0));
+        assert_eq!((qd(&read, 1700), n_alt(&read, 1700)), (160.0 / 6.0, 1.0));
+        // HaplotypeCaller's 0/2 is kept: QUALapprox 200 less 10 (0/2's PL) over VarDP 6.
+        assert_eq!((qd(&computed, 1950), qd(&read, 1950)), (190.0 / 6.0, 200.0 / 6.0));
     }
 }

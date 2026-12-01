@@ -12,6 +12,11 @@ compared with the models': a difference is an error, and a table that records no
 checked (a warning). `--allow-region-mismatch` makes a different BED a warning; models that
 record different digests of one region are still an error.
 
+A table whose gVCF annotations were obtained otherwise than some models' training tables' (read
+from a reblocked gVCF for one, computed from HaplotypeCaller's un-reblocked gVCF for the other) is
+scored with one warning naming those models (not models trained on both); see
+[HaplotypeCaller's un-reblocked gVCF](../user-guide/feature-sources.md#haplotypecallers-un-reblocked-gvcf).
+
 ## Usage
 
 ```console

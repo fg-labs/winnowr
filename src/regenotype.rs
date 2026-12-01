@@ -32,7 +32,7 @@ pub struct RegenotypeTarget {
 }
 
 /// True for a spanning deletion (`*`) or a symbolic allele (e.g. `<NON_REF>`).
-fn is_symbolic(allele: &str) -> bool {
+fn is_symbolic_or_spanning(allele: &str) -> bool {
     allele == "*" || allele.starts_with('<')
 }
 
@@ -80,7 +80,8 @@ pub fn regenotyped_alleles<S: AsRef<str>>(
                 .enumerate()
                 .skip(1)
                 .filter(|(_, allele)| {
-                    !is_symbolic(allele) && allele.len() as i64 - reference.len() as i64 == delta
+                    !is_symbolic_or_spanning(allele)
+                        && allele.len() as i64 - reference.len() as i64 == delta
                 })
                 .map(|(index, _)| index)
                 .collect();
@@ -104,7 +105,7 @@ pub fn regenotyped_alleles<S: AsRef<str>>(
     };
     let extended: Vec<String> = alleles
         .iter()
-        .map(|a| if is_symbolic(a) { a.clone() } else { format!("{a}{suffix}") })
+        .map(|a| if is_symbolic_or_spanning(a) { a.clone() } else { format!("{a}{suffix}") })
         .collect();
     let head = &extended[0][..(tract.start - start) as usize];
     let tail = &extended[0][(tract.end - start) as usize..];

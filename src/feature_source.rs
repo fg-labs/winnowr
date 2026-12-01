@@ -7,7 +7,9 @@
 //! has instead (see [`crate::raw_records::AnnotationInputs`]), and the
 //! [`FeatureSource::VcfAlignments`] source measures the mapping qualities and depth from the reads
 //! too. The values differ slightly, so a model scores only calls whose features come from the
-//! source it was trained on: feature tables and models record their source.
+//! source it was trained on: feature tables and models record their source. Within the gVCF
+//! source, they also record whether the gVCF annotations were read or computed from
+//! HaplotypeCaller's own gVCF ([`GvcfAnnotations`]).
 
 use std::fmt;
 
@@ -122,6 +124,97 @@ impl<'de> serde::Deserialize<'de> for FeatureSource {
     }
 }
 
+/// How the gVCF source's `QUALapprox`, `VarDP` and per-allele `AS_RAW_MQ` of a feature table, or of
+/// the tables a model was trained on, were obtained.
+///
+/// Both ways give ReblockGVCF's (`-do-qual-approx`) values but at the calls of
+/// [`GvcfAnnotations::DIFFERENCES`] (see [`crate::gvcf`]), so they are of one feature source.
+/// They are recorded so that mixing them is never silent: `train` warns about tables that differ,
+/// `check-models` about gVCF-source models that differ, and `evaluate`, `stratify` and `score`,
+/// once per run, about calls whose annotations were obtained otherwise than a model's training
+/// tables' (but not about a model trained on both, which records [`GvcfAnnotations::Mixed`]).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum GvcfAnnotations {
+    /// Read from the records that carry them: a reblocked gVCF, or a VCF that keeps them. Also
+    /// the value of every other feature source.
+    #[default]
+    Read,
+    /// Computed by winnowr from the FORMAT/GT, FORMAT/PL and FORMAT/AD of HaplotypeCaller's own
+    /// (un-reblocked) gVCF, as ReblockGVCF would.
+    Computed,
+    /// Of a model whose training tables were of both. A feature table is never mixed.
+    Mixed,
+}
+
+crate::common::named_enum!(GvcfAnnotations, "gVCF annotations", {
+    Read => "read",
+    Computed => "computed",
+    Mixed => "mixed",
+});
+
+impl GvcfAnnotations {
+    /// The calls at which computed annotations differ from those ReblockGVCF writes, for
+    /// messages: those it re-genotypes, keeping a call (HaplotypeCaller's genotype is kept), the
+    /// spanning deletions it drops, and sites without RAW_MQandDP (which it fills in).
+    pub const DIFFERENCES: &'static str = "calls ReblockGVCF re-genotypes, spanning deletions \
+                                           (`*`) it drops, and sites without RAW_MQandDP";
+
+    /// True for [`GvcfAnnotations::Read`], which feature tables and models do not record, so that
+    /// theirs are as before.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == GvcfAnnotations::Read
+    }
+
+    /// The value every one of `values` has, or [`GvcfAnnotations::Mixed`] if they differ
+    /// ([`GvcfAnnotations::Read`] for none).
+    #[must_use]
+    pub fn merged<I: IntoIterator<Item = GvcfAnnotations>>(values: I) -> GvcfAnnotations {
+        let mut values = values.into_iter();
+        let Some(first) = values.next() else { return GvcfAnnotations::Read };
+        if values.all(|value| value == first) { first } else { GvcfAnnotations::Mixed }
+    }
+
+    /// The gVCF annotations of training tables, given by sample: their shared value, or
+    /// [`GvcfAnnotations::Mixed`], with a warning naming a sample of each, when some were read and
+    /// others computed. Logged when not read.
+    #[must_use]
+    pub fn of_training_tables(tables: &[(&str, GvcfAnnotations)]) -> GvcfAnnotations {
+        let merged = GvcfAnnotations::merged(tables.iter().map(|&(_, annotations)| annotations));
+        let first = tables.first();
+        let other = first.and_then(|&(_, first)| tables.iter().find(|&&(_, a)| a != first));
+        if let (Some((first, first_annotations)), Some((other, other_annotations))) = (first, other)
+        {
+            log::warn!(
+                "--tables hold gVCF annotations obtained in different ways: {first}'s {}, \
+                 {other}'s {}; they are ReblockGVCF's values either way, except at {}, and the \
+                 model records them as mixed",
+                first_annotations.describe(),
+                other_annotations.describe(),
+                GvcfAnnotations::DIFFERENCES
+            );
+        } else if !merged.is_default() {
+            log::info!("The training tables' gVCF annotations were {}", merged.describe());
+        }
+        merged
+    }
+
+    /// What the value means, for messages.
+    #[must_use]
+    pub fn describe(&self) -> &'static str {
+        match self {
+            GvcfAnnotations::Read => {
+                "read from the records that carry them (e.g. a reblocked gVCF)"
+            }
+            GvcfAnnotations::Computed => "computed from HaplotypeCaller's un-reblocked gVCF",
+            GvcfAnnotations::Mixed => "read for some training tables and computed for others",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -193,6 +286,37 @@ mod tests {
         assert_eq!(deeper.to_string().to_uppercase().parse::<FeatureSource>().unwrap(), deeper);
         assert_eq!(shared_source([legacy, explicit], |source| *source), Ok(Some(legacy)));
         assert_eq!(shared_source([legacy, deeper], |source| *source), Err((legacy, deeper)));
+    }
+
+    #[rstest]
+    #[case::read(GvcfAnnotations::Read, "read")]
+    #[case::computed(GvcfAnnotations::Computed, "computed")]
+    #[case::mixed(GvcfAnnotations::Mixed, "mixed")]
+    fn gvcf_annotations_round_trip_through_text_and_json(
+        #[case] value: GvcfAnnotations,
+        #[case] text: &str,
+    ) {
+        assert_eq!(value.to_string(), text);
+        assert_eq!(text.parse::<GvcfAnnotations>().unwrap(), value);
+        let json = serde_json::to_string(&value).unwrap();
+        assert_eq!(json, format!("\"{text}\""));
+        assert_eq!(serde_json::from_str::<GvcfAnnotations>(&json).unwrap(), value);
+        let error = serde_json::from_str::<GvcfAnnotations>("\"guessed\"").unwrap_err();
+        assert!(error.to_string().starts_with("unknown variant `guessed`"), "{error}");
+        let error = "guessed".parse::<GvcfAnnotations>().unwrap_err().to_string();
+        assert!(error.starts_with("unknown gVCF annotations 'guessed'"), "{error}");
+    }
+
+    /// Only reading them is the default; the shared value of none is the default, and of values
+    /// that differ is mixed.
+    #[test]
+    fn gvcf_annotations_merge_to_their_shared_value_or_mixed() {
+        use GvcfAnnotations::{Computed, Mixed, Read};
+        assert!(Read.is_default() && !Computed.is_default() && !Mixed.is_default());
+        assert_eq!(GvcfAnnotations::merged([]), Read);
+        assert_eq!(GvcfAnnotations::merged([Computed, Computed]), Computed);
+        assert_eq!(GvcfAnnotations::merged([Read, Computed, Read]), Mixed);
+        assert_eq!(GvcfAnnotations::merged([Mixed]), Mixed);
     }
 
     /// Only the gVCF source is the default, which tables and models do not record.

@@ -10,7 +10,7 @@ use winnowr_xgboost::Booster;
 
 use crate::alignment_provenance::AlignmentProvenance;
 use crate::common::{Task, VariantType};
-use crate::feature_source::FeatureSource;
+use crate::feature_source::{FeatureSource, GvcfAnnotations};
 use crate::fitting::{fit_booster, validation_mask};
 use crate::model::{
     CvFolds, MODEL_FORMAT_VERSION, ModelInfo, TrainingParams, WinnowrModel, num_classes,
@@ -409,6 +409,8 @@ pub struct TrainingSpec<'a> {
     pub pileup_settings: Option<PileupOptions>,
     /// The feature source of the training tables.
     pub feature_source: FeatureSource,
+    /// Whether the training tables' gVCF annotations were read, computed, or mixed.
+    pub gvcf_annotations: GvcfAnnotations,
     /// How the training tables' reads were aligned, if known.
     pub alignment: Option<AlignmentProvenance>,
     /// The digest of each region BED the features use, as the training tables record it.
@@ -829,6 +831,7 @@ fn model_info(
         strlen_settings: spec.strlen_settings,
         pileup_settings: spec.pileup_settings,
         feature_source: spec.feature_source,
+        gvcf_annotations: spec.gvcf_annotations,
         alignment: spec.alignment.clone(),
         region_digests: spec.region_digests.clone(),
         policy_region_digests: spec.policy_region_digests.clone(),
@@ -1065,6 +1068,7 @@ mod tests {
             strlen_settings: None,
             pileup_settings: None,
             feature_source: FeatureSource::Gvcf,
+            gvcf_annotations: GvcfAnnotations::Read,
             alignment: None,
             region_digests: BTreeMap::new(),
             policy_region_digests: BTreeMap::new(),
@@ -1157,6 +1161,7 @@ mod tests {
             strlen_settings: strlen,
             pileup_settings: pileup,
             feature_source: FeatureSource::Gvcf,
+            gvcf_annotations: GvcfAnnotations::Read,
             alignment: None,
             region_digests: BTreeMap::new(),
             policy_region_digests: BTreeMap::new(),

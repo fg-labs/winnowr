@@ -50,6 +50,10 @@ pub enum Check {
     ReferenceMismatch,
     /// The models' features come from different feature sources (read settings included).
     FeatureSourceDiffers,
+    /// Some gVCF-source models were trained on read gVCF annotations and some on computed ones
+    /// (see [`crate::feature_source::GvcfAnnotations`]): `score` warns about some of them
+    /// whatever gVCF it is given.
+    GvcfAnnotationsDiffer,
     /// The models need repeat-length evidence measured with different settings.
     StrlenSettingsDiffer,
     /// The models need pileup evidence measured with different settings.
@@ -119,6 +123,7 @@ named_enum!(Check, "check", {
     ReferenceDiffers => "reference_differs",
     ReferenceMismatch => "reference_mismatch",
     FeatureSourceDiffers => "feature_source_differs",
+    GvcfAnnotationsDiffer => "gvcf_annotations_differ",
     StrlenSettingsDiffer => "strlen_settings_differ",
     PileupSettingsDiffer => "pileup_settings_differ",
     PileupAlignmentPasses => "pileup_alignment_passes",
@@ -313,6 +318,7 @@ pub fn check_model_set(set: &ModelSet<'_>, inputs: &SetInputs<'_>) -> Vec<Proble
         problems.extend(reference_differs(set));
         problems.extend(reference_mismatch(set, inputs));
         problems.extend(feature_source(set));
+        problems.extend(gvcf_annotations_differ(set));
         problems.extend(evidence_differs::<StrlenOptions>(set, Check::StrlenSettingsDiffer));
         problems.extend(evidence_differs::<PileupOptions>(set, Check::PileupSettingsDiffer));
         problems.extend(pileup_alignment_passes(set));
@@ -503,6 +509,41 @@ fn feature_source(set: &ModelSet<'_>) -> Option<Problem> {
         described.join("; ")
     );
     Some(Problem::error(Check::FeatureSourceDiffers, None, message))
+}
+
+/// [`Check::GvcfAnnotationsDiffer`]: some models of the gVCF source were trained on read gVCF
+/// annotations and some on computed ones (see [`crate::feature_source::GvcfAnnotations`]), so
+/// that `score` warns about some of them whatever gVCF it is given. Models trained on both
+/// (mixed), about which `score` never warns, are not compared. A warning: the values agree but at
+/// the calls of [`crate::feature_source::GvcfAnnotations::DIFFERENCES`].
+fn gvcf_annotations_differ(set: &ModelSet<'_>) -> Option<Problem> {
+    use crate::feature_source::GvcfAnnotations;
+    let compared: Vec<(&PathBuf, &&ModelInfo)> = set
+        .paths
+        .iter()
+        .zip(set.infos)
+        .filter(|(_, info)| {
+            info.feature_source == FeatureSource::Gvcf
+                && info.gvcf_annotations != GvcfAnnotations::Mixed
+        })
+        .collect();
+    let first = compared.first()?.1.gvcf_annotations;
+    if compared.iter().all(|(_, info)| info.gvcf_annotations == first) {
+        return None;
+    }
+    let described: Vec<String> = compared
+        .iter()
+        .map(|(path, info)| format!("{}: {}", path.display(), info.gvcf_annotations))
+        .collect();
+    let message = format!(
+        "--models were trained on gVCF annotations obtained in different ways ({}): score warns \
+         about the models whose annotations were obtained otherwise than the calls'; the values \
+         match except at {}; retrain the models on tables whose annotations were obtained the \
+         same way to clear this warning",
+        described.join("; "),
+        GvcfAnnotations::DIFFERENCES
+    );
+    Some(Problem::warning(Check::GvcfAnnotationsDiffer, None, message))
 }
 
 /// The settings the models need evidence `E` measured with: `None` if no model uses it.
@@ -1723,6 +1764,30 @@ mod tests {
              on: other lengths: chr1 (5 bp, model 1000 bp)"
         );
         assert!(check(&[snp], &SetInputs::default()).is_empty());
+    }
+
+    /// gVCF-source models trained on read and on computed gVCF annotations get a warning; mixed
+    /// models and models of other sources are not compared.
+    #[test]
+    fn models_whose_gvcf_annotations_differ_warn() {
+        let (mut snp, mut indel) = (info(VariantType::Snp), info(VariantType::Indel));
+        assert!(check(&[snp.clone(), indel.clone()], &SetInputs::default()).is_empty());
+        indel.gvcf_annotations = crate::feature_source::GvcfAnnotations::Computed;
+        let problems = check(&[snp.clone(), indel.clone()], &SetInputs::default());
+        assert_eq!(checks(&problems), [Check::GvcfAnnotationsDiffer]);
+        assert_eq!(problems[0].severity, Severity::Warning);
+        let message = &problems[0].message;
+        assert!(message.contains("(a.winnowr.json: read; b.winnowr.json: computed)"), "{message}");
+        snp.gvcf_annotations = crate::feature_source::GvcfAnnotations::Computed;
+        assert!(check(&[snp.clone(), indel.clone()], &SetInputs::default()).is_empty());
+        // A mixed model, about which score never warns, is not compared.
+        snp.gvcf_annotations = crate::feature_source::GvcfAnnotations::Mixed;
+        assert!(check(&[snp.clone(), indel.clone()], &SetInputs::default()).is_empty());
+        // Nor is a model of another source: only the sources differ.
+        snp.feature_source = FeatureSource::Vcf;
+        snp.gvcf_annotations = crate::feature_source::GvcfAnnotations::Read;
+        let problems = check(&[snp, indel], &SetInputs::default());
+        assert_eq!(checks(&problems), [Check::FeatureSourceDiffers]);
     }
 
     /// Feature sources that differ only in their read settings differ.
