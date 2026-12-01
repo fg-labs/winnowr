@@ -582,10 +582,12 @@ struct Annotated {
     span: (i64, i64),
     /// The candidate alleles a counted read's allele is read from, or `None` if the record's
     /// alleles are not read (its equivalence window is too long; see
-    /// [`crate::haplotype_alleles::MAX_WINDOW`]). The sums are of the reference and of the
-    /// alternate alleles the genotype calls (see [`counts_allele`]: ReblockGVCF keeps `AS_RAW_MQ`
-    /// for these alleles only); a read of an uncalled alternate is in neither sum.
+    /// [`crate::haplotype_alleles::MAX_WINDOW`]).
     alleles: Option<HaplotypeAlleles>,
+    /// The alternate alleles the genotype calls. The sums are of the reference and of the
+    /// alternate alleles counted by these (see [`counts_allele`]: ReblockGVCF keeps `AS_RAW_MQ`
+    /// for these alleles only); a read of an uncounted alternate is in neither sum.
+    called: CalledAlts,
 }
 
 impl Annotated {
@@ -603,15 +605,8 @@ impl Annotated {
             (start - flank).max(0),
             (start + reference.len() as i64 + flank).min(contig.len() as i64),
         );
-        let alleles = HaplotypeAlleles::of_record(
-            contig,
-            pos,
-            reference,
-            alts,
-            |index| counts_allele(called, index),
-            options.flank,
-        );
-        Annotated { span, alleles }
+        let alleles = HaplotypeAlleles::of_record(contig, pos, reference, alts, options.flank);
+        Annotated { span, alleles, called }
     }
 }
 
@@ -751,7 +746,7 @@ impl SweepSites for Counting<'_> {
         };
         let alleles = annotated.and_then(|annotated| {
             sums.add(mapq);
-            annotated.alleles.as_ref()
+            annotated.alleles.as_ref().map(|alleles| (alleles, annotated.called))
         });
         // Neither the counts nor the sums read this read's allele (e.g. a full site and a MAPQ
         // below the annotations').
@@ -764,9 +759,11 @@ impl SweepSites for Counting<'_> {
         {
             accumulator.counts[allele][self.options.bin(mapq)] += 1;
         }
-        if let Some(alleles) = alleles {
+        if let Some((alleles, called)) = alleles {
             let bases = bases.get_or_init(|| resolve_reference_bases(record, cigar, self.contig));
-            match alleles.sum_of(record, bases, cigar, self.contig, self.options.min_base_quality) {
+            let allele =
+                alleles.classify(record, bases, cigar, self.contig, self.options.min_base_quality);
+            match allele.sum(|index| counts_allele(called, index)) {
                 Some(Sum::Ref) => sums.add_allele(mapq, false),
                 Some(Sum::Alt) => sums.add_allele(mapq, true),
                 Some(Sum::Neither) | None => {}
