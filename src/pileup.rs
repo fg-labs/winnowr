@@ -72,10 +72,21 @@ pub const HIGH_MAPQ: u8 = 20;
 
 pub use crate::read_settings::{FLANK, MIN_BASE_QUALITY};
 
+/// How an indel record's alleles are read from a read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PileupAlleles {
+    /// By the read's length change across the repeat tract (`alleles=length`).
+    #[default]
+    Length,
+    /// By matching the read against every allele's haplotype (`alleles=haplotype`).
+    Haplotype,
+}
+
 /// How reads are binned and which of their bases count.
 ///
 /// Written as comma-separated settings (see [`fmt::Display`] and [`std::str::FromStr`]), e.g.
-/// `mapq20,bq10,flank5`, in pileup tables, feature tables and models.
+/// `mapq20,bq10,flank5`, in pileup tables, feature tables and models. The default `alleles=length`
+/// is not written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PileupOptions {
     /// Reads with MAPQ at least this are in the high bin; reads with MAPQ from 1 to one less are
@@ -85,13 +96,20 @@ pub struct PileupOptions {
     pub min_base_quality: u8,
     /// The aligned bases an indel read needs outside each end of the repeat tract.
     pub flank: u64,
+    /// How an indel record's alleles are read from a read.
+    pub alleles: PileupAlleles,
 }
 
 impl Default for PileupOptions {
     /// The high bin from MAPQ [`HIGH_MAPQ`], base quality [`MIN_BASE_QUALITY`] and [`FLANK`]
     /// flank bases.
     fn default() -> Self {
-        PileupOptions { high_mapq: HIGH_MAPQ, min_base_quality: MIN_BASE_QUALITY, flank: FLANK }
+        PileupOptions {
+            high_mapq: HIGH_MAPQ,
+            min_base_quality: MIN_BASE_QUALITY,
+            flank: FLANK,
+            alleles: PileupAlleles::Length,
+        }
     }
 }
 
@@ -118,15 +136,21 @@ impl PileupOptions {
     }
 
     /// The pileup settings that read alleles as read annotations do (with the default MAPQ bins,
-    /// which the annotations do not use).
+    /// which the annotations do not use, and `alleles=length`).
     #[must_use]
     pub fn reading_alleles_as(annotations: &ReadAnnotationOptions) -> Self {
         let (min_base_quality, flank) = annotations.settings.alleles_key();
-        PileupOptions { min_base_quality, flank, ..PileupOptions::default() }
+        PileupOptions {
+            min_base_quality,
+            flank,
+            alleles: PileupAlleles::Length,
+            ..PileupOptions::default()
+        }
     }
 
     /// True if the pileup reads alleles with the read annotations' base quality and flank, so
-    /// that one pass over the reads can measure both (each still classifies alleles its own way).
+    /// that one pass over the reads can measure both (as each reads a read's allele without the
+    /// genotype, they share its classification, which each maps in its own way).
     #[must_use]
     pub fn reads_alleles_as(&self, annotations: &ReadAnnotationOptions) -> bool {
         self.settings().alleles_key() == annotations.settings.alleles_key()
@@ -134,9 +158,14 @@ impl PileupOptions {
 }
 
 impl fmt::Display for PileupOptions {
-    /// Every setting, as [`std::str::FromStr`] parses it back: e.g. `mapq20,bq10,flank5`.
+    /// Every setting but the default `alleles=length`, as [`std::str::FromStr`] parses it back:
+    /// e.g. `mapq20,bq10,flank5` or `mapq20,bq10,flank5,alleles=haplotype`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.settings().fmt(f)
+        self.settings().fmt(f)?;
+        match self.alleles {
+            PileupAlleles::Length => Ok(()),
+            PileupAlleles::Haplotype => f.write_str(",alleles=haplotype"),
+        }
     }
 }
 
@@ -144,9 +173,23 @@ impl std::str::FromStr for PileupOptions {
     type Err = anyhow::Error;
 
     /// Parses comma-separated settings over the defaults: `mapqN` (the high bin's lowest MAPQ),
-    /// `bqN` and `flankN` (`default` alone is the defaults).
+    /// `bqN`, `flankN` and `alleles=length|haplotype` (`default` alone is the defaults).
     fn from_str(text: &str) -> Result<Self> {
-        let settings = PileupOptions::default().settings().parse_over(text, "pileup")?;
+        let mut alleles = PileupAlleles::Length;
+        let parse_alleles = |value: &str, item: &str| {
+            alleles = match value {
+                "length" => PileupAlleles::Length,
+                "haplotype" => PileupAlleles::Haplotype,
+                _ => bail!("bad allele reader in {item}: expected length or haplotype"),
+            };
+            Ok(())
+        };
+        let settings = PileupOptions::default().settings().parse_over_with(
+            text,
+            "pileup",
+            Some(("alleles=", "alleles=length|haplotype")),
+            parse_alleles,
+        )?;
         if settings.mapq < 2 {
             bail!("the high MAPQ bin must start at 2 or more, so that the low bin is not empty");
         }
@@ -154,6 +197,7 @@ impl std::str::FromStr for PileupOptions {
             high_mapq: settings.mapq,
             min_base_quality: settings.min_base_quality,
             flank: settings.flank,
+            alleles,
         })
     }
 }
@@ -1080,7 +1124,10 @@ mod tests {
         assert_eq!("default".parse::<PileupOptions>().unwrap(), default);
         assert_eq!("".parse::<PileupOptions>().unwrap(), default);
         let other: PileupOptions = "mapq30,bq0,flank2".parse().unwrap();
-        assert_eq!(other, PileupOptions { high_mapq: 30, min_base_quality: 0, flank: 2 });
+        assert_eq!(
+            other,
+            PileupOptions { high_mapq: 30, min_base_quality: 0, flank: 2, ..default }
+        );
         assert_eq!(other.to_string().parse::<PileupOptions>().unwrap(), other);
         assert_eq!(serde_json::to_string(&other).unwrap(), "\"mapq30,bq0,flank2\"");
         assert_eq!(serde_json::from_str::<PileupOptions>("\"mapq30,bq0,flank2\"").unwrap(), other);
@@ -1217,6 +1264,66 @@ mod tests {
         let Some(fifo) = std::env::var_os("WINNOWR_PILEUP_FIFO") else { return };
         assert_eq!(crate::evidence::read_alignment(&[Path::new(&fifo)]).unwrap(), None);
         crate::testing::child_body_ran();
+    }
+
+    #[test]
+    fn pileup_alleles_setting_round_trips() {
+        let default = PileupOptions::default();
+        assert_eq!(default.alleles, PileupAlleles::Length);
+        let length: PileupOptions = "mapq20,bq10,flank5".parse().unwrap();
+        assert_eq!(length, default);
+        assert_eq!(length.to_string(), "mapq20,bq10,flank5");
+        let explicit: PileupOptions = "alleles=length".parse().unwrap();
+        assert_eq!(explicit, default);
+        assert_eq!(explicit.to_string(), "mapq20,bq10,flank5");
+        let haplotype: PileupOptions = "alleles=haplotype".parse().unwrap();
+        assert_eq!(haplotype, PileupOptions { alleles: PileupAlleles::Haplotype, ..default });
+        assert_eq!(haplotype.to_string(), "mapq20,bq10,flank5,alleles=haplotype");
+        let other: PileupOptions = "flank2,alleles=haplotype,mapq30".parse().unwrap();
+        assert_eq!(other.to_string(), "mapq30,bq10,flank2,alleles=haplotype");
+        for options in [default, haplotype, other] {
+            let json = serde_json::to_string(&options).unwrap();
+            assert_eq!(serde_json::from_str::<PileupOptions>(&json).unwrap(), options);
+        }
+        assert_eq!(
+            serde_json::to_string(&haplotype).unwrap(),
+            "\"mapq20,bq10,flank5,alleles=haplotype\""
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::unknown_reader(
+        "alleles=foo",
+        "bad allele reader in alleles=foo: expected length or haplotype"
+    )]
+    #[case::capitalised(
+        "alleles=Haplotype",
+        "bad allele reader in alleles=Haplotype: expected length or haplotype"
+    )]
+    #[case::upper_case(
+        "alleles=HAPLOTYPE",
+        "bad allele reader in alleles=HAPLOTYPE: expected length or haplotype"
+    )]
+    #[case::no_reader("alleles=", "bad allele reader in alleles=: expected length or haplotype")]
+    #[case::twice(
+        "alleles=haplotype,alleles=length",
+        "the pileup setting alleles=length|haplotype is given twice ('alleles=haplotype' and \
+         'alleles=length')"
+    )]
+    fn pileup_alleles_setting_errors(#[case] text: &str, #[case] expected: &str) {
+        assert_eq!(text.parse::<PileupOptions>().unwrap_err().to_string(), expected);
+    }
+
+    #[test]
+    fn pileup_tables_of_another_allele_reader_are_refused() {
+        let model = Path::new("m.winnowr.json");
+        let length = PileupOptions::default();
+        let haplotype: PileupOptions = "alleles=haplotype".parse().unwrap();
+        for (table, expected) in [(haplotype, length), (length, haplotype)] {
+            let message = check_options(table, "pileup tables", expected, model).unwrap_err();
+            let message = message.to_string();
+            assert!(message.contains(&format!("--settings {expected}")), "{message}");
+        }
     }
 
     #[test]
@@ -2980,7 +3087,8 @@ mod tests {
         let error = "maxreads1200".parse::<PileupOptions>().unwrap_err().to_string();
         assert_eq!(
             error,
-            "unknown pileup setting 'maxreads1200' (expected mapqN, bqN, flankN or default)"
+            "unknown pileup setting 'maxreads1200' (expected mapqN, bqN, flankN, \
+             alleles=length|haplotype or default)"
         );
     }
 

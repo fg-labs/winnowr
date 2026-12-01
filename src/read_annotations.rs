@@ -105,7 +105,7 @@ impl std::str::FromStr for ReadAnnotationOptions {
         let settings = ReadAnnotationOptions::default().settings.parse_over_with(
             text,
             "alignment",
-            Some("maxreads"),
+            Some(("maxreads", "maxreadsN")),
             parse_max_reads,
         )?;
         if settings.mapq == UNAVAILABLE_MAPQ {

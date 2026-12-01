@@ -1255,9 +1255,11 @@ pub(crate) struct PileupArgs {
 
     /// How reads are counted, as comma-separated settings over the defaults: mapqN (the lowest
     /// MAPQ of the high bin), bqN (the minimum base quality of a SNP base) and flankN (the
-    /// aligned flank bases an indel read needs on each side of the repeat tract). The settings
-    /// are recorded in the table; a model scores only tables measured as its training tables
-    /// were.
+    /// aligned flank bases an indel read needs on each side of the repeat tract) and alleles=length
+    /// or alleles=haplotype (how an indel record's alleles are read: by the read's length change
+    /// across the repeat tract, the default, or by matching the read against every allele's
+    /// haplotype). The settings are recorded in the table; a model scores only tables measured as
+    /// its training tables were.
     #[arg(long, default_value_t = PileupOptions::default())]
     pub(crate) settings: PileupOptions,
 
