@@ -97,7 +97,7 @@ rustix = { version = "1.1.6", features = ["fs", "process"] }
 mimalloc = { version = "0.1.52", default-features = false, features = ["override"] }
 
 [dev-dependencies]
-rstest = "0.28.0"
+rstest = "0.29.0"
 
 [profile.release]
 lto = "fat"
