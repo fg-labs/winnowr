@@ -13,7 +13,8 @@ use std::fmt;
 
 use anyhow::{Result, bail};
 
-use crate::read_settings::{FLANK, MIN_BASE_QUALITY, ReadSettings, parse_number};
+use crate::haplotype_alleles::ReadAllele;
+use crate::read_settings::{ExtraSetting, FLANK, MIN_BASE_QUALITY, ReadSettings, parse_number};
 
 /// The MAPQ a read needs to be counted (by default): HaplotypeCaller's default minimum (it is 1
 /// in DRAGEN mode).
@@ -105,7 +106,7 @@ impl std::str::FromStr for ReadAnnotationOptions {
         let settings = ReadAnnotationOptions::default().settings.parse_over_with(
             text,
             "alignment",
-            Some("maxreads"),
+            Some(ExtraSetting { prefix: "maxreads", label: "maxreadsN" }),
             parse_max_reads,
         )?;
         if settings.mapq == UNAVAILABLE_MAPQ {
@@ -169,6 +170,35 @@ impl MapqSums {
     #[must_use]
     pub fn is_full(&self, max_reads: u64) -> bool {
         self.n_reads >= max_reads
+    }
+}
+
+/// Which allele sum of [`MapqSums`] a read's allele goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sum {
+    /// The reference allele's.
+    Ref,
+    /// The called alternate alleles'.
+    Alt,
+    /// Neither: an alternate allele the genotype does not call.
+    Neither,
+}
+
+/// The allele sum a read of `allele` goes to, where `called` tells which ALTs (by 1-based index)
+/// go to the ALT sum: for one candidate, exact or nearest, REF's sum for index 0, the ALT sum for
+/// a called ALT and neither for another; `None` for no candidate or a tie (between REF and an
+/// ALT, or between two ALTs). The pileup reads the same allele in its own way (see
+/// [`crate::pileup`]).
+pub fn annotation_sum(allele: &ReadAllele, called: impl Fn(u32) -> bool) -> Option<Sum> {
+    match allele {
+        ReadAllele::Exact(candidates) | ReadAllele::Nearest(candidates) => {
+            match candidates.as_slice() {
+                [0] => Some(Sum::Ref),
+                &[index] => Some(if called(index) { Sum::Alt } else { Sum::Neither }),
+                _ => None,
+            }
+        }
+        ReadAllele::NotRead | ReadAllele::NoMatch { .. } => None,
     }
 }
 

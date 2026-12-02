@@ -37,66 +37,63 @@ pub struct ReadSettings {
 impl ReadSettings {
     /// The settings that alleles are read with: the base quality and the flank (the MAPQ only
     /// decides whether a read is counted, or its bin). Consumers whose settings have the same key
-    /// can share one pass over the reads; the pileup and the read annotations still classify a
-    /// read's allele each in their own way.
+    /// can share one pass over the reads; those that both read a read's allele by its haplotypes
+    /// (the read annotations, and the pileup under `alleles=haplotype`) also share one
+    /// classification of each read's allele, which each maps in its own way.
     #[must_use]
     pub fn alleles_key(&self) -> (u8, u64) {
         (self.min_base_quality, self.flank)
     }
 
     /// Parses comma-separated settings over these (the defaults): `mapqN`, `bqN` and `flankN`,
-    /// each at most once, in any order (`default` alone is the defaults). `kind` names the
-    /// settings in errors (e.g. `pileup`).
+    /// each at most once, in any order (`default` alone is the defaults), and, if `extra` is
+    /// given, a setting of the caller's own at most once (see [`ExtraSetting`]).
+    ///
+    /// `parse_extra` is given the value (the text after the prefix) and the whole item. `kind`
+    /// names the settings in errors (e.g. `pileup`).
     ///
     /// # Errors
     ///
-    /// Returns an error, which says what is expected, if an item is not a setting, is given
-    /// twice, or its value is not a number in range (the flank's is
-    /// [`crate::strlen::check_flank`]'s).
-    pub fn parse_over(self, text: &str, kind: &str) -> Result<Self> {
-        self.parse_over_with(text, kind, None, |_, _| Ok(()))
-    }
-
-    /// As [`ReadSettings::parse_over`], also accepting, at most once, a setting of the caller's
-    /// own: `extra` is its prefix (e.g. `maxreads`, for `maxreadsN`), which must neither start
-    /// with nor be a prefix of `mapq`, `bq` or `flank`, and `parse_extra` is given its value (the
-    /// text after the prefix) and the whole item.
+    /// Returns an error, which says what is expected (naming `extra`'s label), if an item is not a
+    /// setting, is given twice, or its value is not a number in range (the flank's is
+    /// [`crate::strlen::check_flank`]'s), or `parse_extra`'s.
     ///
-    /// # Errors
+    /// # Panics
     ///
-    /// Returns an error as [`ReadSettings::parse_over`] does (naming `extra` among the expected
-    /// settings), or `parse_extra`'s.
+    /// Panics if `extra`'s prefix starts with, or is a prefix of, `mapq`, `bq` or `flank`.
     pub fn parse_over_with<F>(
         mut self,
         text: &str,
         kind: &str,
-        extra: Option<&str>,
+        extra: Option<ExtraSetting<'_>>,
         mut parse_extra: F,
     ) -> Result<Self>
     where
         F: FnMut(&str, &str) -> Result<()>,
     {
-        debug_assert!(extra.is_none_or(|extra| {
-            ["mapq", "bq", "flank"]
-                .iter()
-                .all(|own| !own.starts_with(extra) && !extra.starts_with(own))
-        }));
-        let extra_name = extra.map(|prefix| format!("{prefix}N"));
+        assert!(
+            extra.is_none_or(|ExtraSetting { prefix, .. }| {
+                ["mapq", "bq", "flank"]
+                    .iter()
+                    .all(|own| !own.starts_with(prefix) && !prefix.starts_with(own))
+            }),
+            "the {kind} setting prefix {:?} clashes with mapq, bq or flank",
+            extra.map(|extra| extra.prefix).unwrap_or_default()
+        );
         // The item each setting was given as, in the order mapq, bq, flank, extra.
         let mut given: [Option<&str>; 4] = [None; 4];
         for item in text.split(',').map(str::trim).filter(|item| !matches!(*item, "" | "default")) {
-            let extra_value = extra.and_then(|prefix| item.strip_prefix(prefix));
+            let extra_value = extra.and_then(|extra| item.strip_prefix(extra.prefix));
             let (index, name, value) = if let Some(value) = item.strip_prefix("mapq") {
                 (0, "mapqN", value)
             } else if let Some(value) = item.strip_prefix("bq") {
                 (1, "bqN", value)
             } else if let Some(value) = item.strip_prefix("flank") {
                 (2, "flankN", value)
-            } else if let (Some(value), Some(name)) = (extra_value, extra_name.as_deref()) {
-                (3, name, value)
+            } else if let (Some(value), Some(extra)) = (extra_value, extra) {
+                (3, extra.label, value)
             } else {
-                let expected =
-                    extra_name.as_ref().map(|name| format!(", {name}")).unwrap_or_default();
+                let expected = extra.map(|extra| format!(", {}", extra.label)).unwrap_or_default();
                 bail!(
                     "unknown {kind} setting '{item}' (expected mapqN, bqN, flankN{expected} or \
                      default)"
@@ -121,6 +118,17 @@ impl ReadSettings {
     }
 }
 
+/// A setting of a caller's own that [`ReadSettings::parse_over_with`] accepts beside `mapqN`,
+/// `bqN` and `flankN`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtraSetting<'a> {
+    /// The text that starts the setting (e.g. `maxreads`, for `maxreadsN`), which must neither
+    /// start with nor be a prefix of `mapq`, `bq` or `flank`.
+    pub prefix: &'a str,
+    /// The setting's name in errors (e.g. `maxreadsN`).
+    pub label: &'a str,
+}
+
 /// Parses a setting's number, or says in one message what `item` should have been.
 ///
 /// # Errors
@@ -139,7 +147,8 @@ pub fn parse_number<T: std::str::FromStr>(
 }
 
 impl fmt::Display for ReadSettings {
-    /// Every setting, as [`ReadSettings::parse_over`] parses it back: e.g. `mapq20,bq10,flank5`.
+    /// Every setting, as [`ReadSettings::parse_over_with`] parses it back: e.g.
+    /// `mapq20,bq10,flank5`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "mapq{},bq{},flank{}", self.mapq, self.min_base_quality, self.flank)
     }
@@ -154,16 +163,20 @@ mod tests {
     const DEFAULTS: ReadSettings =
         ReadSettings { mapq: 20, min_base_quality: MIN_BASE_QUALITY, flank: FLANK };
 
+    fn parse_over(settings: ReadSettings, text: &str, kind: &str) -> Result<ReadSettings> {
+        settings.parse_over_with(text, kind, None, |_, _| Ok(()))
+    }
+
     #[test]
     fn settings_parse_over_the_defaults_and_print() {
         assert_eq!(DEFAULTS.to_string(), "mapq20,bq10,flank5");
         for defaults in ["", "default", " default ,", "mapq20,bq10,flank5"] {
-            assert_eq!(DEFAULTS.parse_over(defaults, "test").unwrap(), DEFAULTS, "{defaults:?}");
+            assert_eq!(parse_over(DEFAULTS, defaults, "test").unwrap(), DEFAULTS, "{defaults:?}");
         }
-        let other = DEFAULTS.parse_over(" flank2, bq0 ,mapq255", "test").unwrap();
+        let other = parse_over(DEFAULTS, " flank2, bq0 ,mapq255", "test").unwrap();
         assert_eq!(other, ReadSettings { mapq: 255, min_base_quality: 0, flank: 2 });
         assert_eq!(other.to_string(), "mapq255,bq0,flank2");
-        assert_eq!(DEFAULTS.parse_over(&other.to_string(), "test").unwrap(), other);
+        assert_eq!(parse_over(DEFAULTS, &other.to_string(), "test").unwrap(), other);
     }
 
     #[rstest]
@@ -187,7 +200,18 @@ mod tests {
     )]
     #[case::repeated_alike("flank5,flank5", "the test setting flankN is given twice")]
     fn bad_settings_say_what_is_expected(#[case] text: &str, #[case] expected: &str) {
-        let message = DEFAULTS.parse_over(text, "test").unwrap_err().to_string();
+        let message = parse_over(DEFAULTS, text, "test").unwrap_err().to_string();
         assert!(message.starts_with(expected), "{message}");
+    }
+
+    /// An extra setting whose prefix would read one of the shared settings' items is refused in
+    /// every build.
+    #[rstest]
+    #[case::starts_with_a_setting("bqmax")]
+    #[case::prefix_of_a_setting("fl")]
+    #[should_panic(expected = "clashes with mapq, bq or flank")]
+    fn an_extra_setting_must_not_clash(#[case] prefix: &str) {
+        let extra = ExtraSetting { prefix, label: "test" };
+        let _ = DEFAULTS.parse_over_with("default", "test", Some(extra), |_, _| Ok(()));
     }
 }

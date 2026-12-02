@@ -1,8 +1,10 @@
 //! The allele of a read, read by matching the read against every allele's haplotype over the
-//! record's equivalence window, for the read annotations' allele sums (see
-//! [`crate::read_annotations::MapqSums`]). GATK's `AS_RAW_MQ`, which those sums approximate,
-//! assigns a read to an allele by comparing it with whole haplotypes; this does the same with an
-//! exact match, then an edit distance, in place of the pair-HMM.
+//! record's equivalence window. It serves two consumers, which read the same [`ReadAllele`] each
+//! in its own way: the read annotations' allele sums (see [`crate::read_annotations::MapqSums`]
+//! and [`crate::read_annotations::annotation_sum`]), and the pileup's indel counts under
+//! `alleles=haplotype` (see [`crate::pileup`]). GATK's `AS_RAW_MQ`, which those sums
+//! approximate, assigns a read to an allele by comparing it with whole haplotypes; this does the
+//! same with an exact match, then an edit distance, in place of the pair-HMM.
 //!
 //! - **Window.** Each sequence ALT, trimmed of the bases it shares with REF, is an event that can
 //!   often be placed elsewhere without changing the haplotype (an indel in a repeat). Its *roll
@@ -27,17 +29,33 @@
 //!   `N`, matches any base) has that allele, and one that matches several has none (it is
 //!   uninformative). Otherwise, the candidate at the strictly smallest edit distance, if within
 //!   [`MAX_EDIT_DISTANCE`], is its allele ([`NEAREST_ALLELE`]); otherwise it has none. At a free
-//!   end, the distance is to the part of the haplotype the read reaches.
+//!   end, the distance is to the part of the haplotype the read reaches. [`ReadAllele`] keeps
+//!   the candidates a read is tied between, and no genotype: each consumer maps it.
+//! - **Consumers.** The read annotations put a read of a single candidate in REF's sum, the ALT
+//!   sum (an ALT the genotype calls) or neither, and a tied read (between REF and an ALT, or
+//!   between two ALTs) in neither. The pileup counts a read whose candidates are all REF as REF
+//!   and all ALTs as ALT (so a read tied between two ALTs is ALT), a read matching none and
+//!   aligned at both anchors as other, and does not count a read tied between REF and an ALT,
+//!   or one matching none at a free end.
 //!
 //! With unit costs, a read can be as near to two alleles where the pair-HMM would prefer one: in
 //! `A>T,AT`, a read inserting `A` is one edit from both REF and `AT`, and has neither allele.
+//! Such a read is in neither sum and is not counted in the pileup, in keeping with GATK's
+//! `DepthPerAlleleBySample`, which leaves a read informative of no single allele out of `AD`.
 
+use rust_htslib::bam::record::Cigar;
 use smallvec::SmallVec;
 
 use crate::alleles::{is_sequence_allele, trim_alleles};
 
-/// The longest window (in reference bases) a record is read over: a record whose ALTs can be
-/// placed across a longer span (a long repeat) has no allele sums.
+// `MAX_WINDOW`, `MAX_EDIT_DISTANCE` and `NEAREST_ALLELE` define what `alleles=haplotype` reads
+// as a read's allele: changing one changes recorded evidence, and needs a new value of that
+// setting (cf. `crate::read_pass::MAX_READS`).
+
+/// The longest window (in reference bases) a record is read over. A record whose ALTs can be
+/// placed across a longer span (a long repeat) has no allele sums, and under `alleles=haplotype`
+/// its pileup counts are read as `alleles=length` reads them (by length; not at all if it has no
+/// pure insertion or deletion allele).
 pub const MAX_WINDOW: i64 = 300;
 
 /// The largest edit distance at which a read is its nearest allele.
@@ -48,15 +66,24 @@ pub const MAX_EDIT_DISTANCE: usize = 2;
 /// sources guide).
 pub const NEAREST_ALLELE: bool = true;
 
-/// Which allele sum a candidate allele's reads go to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Sum {
-    /// The reference allele's.
-    Ref,
-    /// The called alternate alleles'.
-    Alt,
-    /// Neither: an alternate allele the genotype does not call.
-    Neither,
+/// A read's allele among a record's candidates (see the module docs), by record allele index: 0
+/// for REF, then each sequence ALT's 1-based index in the record's ALTs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadAllele {
+    /// No allele can be read: the read has no bases, skips reference at or between the anchors,
+    /// is free at both ends, or does not reach the window.
+    NotRead,
+    /// The candidates the read matches exactly (one or more; several are tied).
+    Exact(SmallVec<[u32; 2]>),
+    /// The candidates at the strictly smallest edit distance within [`MAX_EDIT_DISTANCE`], when
+    /// it matches none exactly (one or more; several are tied).
+    Nearest(SmallVec<[u32; 2]>),
+    /// The read matches no candidate; `anchored` if it is aligned at both anchors (free at
+    /// neither end).
+    NoMatch {
+        /// True if the read is free at neither end.
+        anchored: bool,
+    },
 }
 
 /// The candidate alleles of a record over its equivalence window, for reading the allele of a
@@ -69,24 +96,22 @@ pub struct HaplotypeAlleles {
     last: i64,
     /// The 0-based, half-open window.
     window: (i64, i64),
-    /// Each candidate's bases over the window (upper case), and the sum its reads go to: REF
-    /// first, then the sequence ALTs in record order. The flank bases between the window and the
-    /// anchors, the same in every candidate, are read from the contig when a read is compared,
-    /// so that a wide flank is not copied into every candidate.
-    haplotypes: Vec<(Vec<u8>, Sum)>,
+    /// Each candidate's bases over the window (upper case), and its record allele index (see
+    /// [`ReadAllele`]): REF first, then the sequence ALTs in record order. The flank bases
+    /// between the window and the anchors, the same in every candidate, are read from the contig
+    /// when a read is compared, so that a wide flank is not copied into every candidate.
+    haplotypes: Vec<(Vec<u8>, u32)>,
 }
 
 impl HaplotypeAlleles {
-    /// The candidate alleles of a record at 1-based `pos` with `reference` and `alts`, of which
-    /// those `called` (by 1-based index) go to the ALT sum, read `flank` bases outside the
-    /// window; or `None` if the record cannot be read: its window is longer than [`MAX_WINDOW`],
-    /// the contig does not hold its REF, or `flank` is 0.
+    /// The candidate alleles of a record at 1-based `pos` with `reference` and `alts`, read
+    /// `flank` bases outside the window; or `None` if the record cannot be read: its window is
+    /// longer than [`MAX_WINDOW`], the contig does not hold its REF, or `flank` is 0.
     pub fn of_record<S: AsRef<[u8]>>(
         contig: &[u8],
         pos: u64,
         reference: &[u8],
         alts: &[S],
-        called: impl Fn(u32) -> bool,
         flank: u64,
     ) -> Option<HaplotypeAlleles> {
         let start = i64::try_from(pos.checked_sub(1)?).ok()?;
@@ -120,11 +145,15 @@ impl HaplotypeAlleles {
         let haplotype = |allele: &[u8]| -> Vec<u8> {
             before.iter().chain(allele).chain(after).map(u8::to_ascii_uppercase).collect()
         };
-        let mut haplotypes = vec![(haplotype(&contig[start as usize..ref_end as usize]), Sum::Ref)];
-        haplotypes.extend(sequence_alts().map(|(index, alt)| {
-            (haplotype(alt), if called(index) { Sum::Alt } else { Sum::Neither })
-        }));
+        let mut haplotypes = vec![(haplotype(&contig[start as usize..ref_end as usize]), 0)];
+        haplotypes.extend(sequence_alts().map(|(index, alt)| (haplotype(alt), index)));
         Some(HaplotypeAlleles { first, last, window: (beg, end), haplotypes })
+    }
+
+    /// The 0-based anchors (first, last): `flank` bases outside the window on each side (the
+    /// first may be negative, and the last past the contig's end).
+    pub fn anchors(&self) -> (i64, i64) {
+        (self.first, self.last)
     }
 
     /// The flank bases of `contig` strictly between each anchor and the window, cut at the
@@ -138,34 +167,53 @@ impl HaplotypeAlleles {
         (&contig[lo as usize..beg as usize], &contig[end as usize..hi.max(end) as usize])
     }
 
-    /// The sum a read's allele goes to, or `None` if it has no allele (see the module docs): it
-    /// is aligned at neither anchor, skips reference at or between them, has no bases (SEQ
-    /// `*`), does not reach the window, or matches no candidate (or several). `bases` are the
-    /// read's bases with any `=` resolved against `contig`, the record's contig; a base below
-    /// `min_base_quality`, or `N`, matches any.
-    pub fn sum_of(
+    /// The allele of a read (see the module docs): [`ReadAllele::NotRead`] if it is aligned at
+    /// neither anchor, skips reference at or between them, has no bases (SEQ `*`), or does not
+    /// reach the window; else the candidates it matches exactly, else those it is nearest to,
+    /// else none. `bases` are the read's bases with any `=` resolved against `contig`, the
+    /// record's contig; a base below `min_base_quality`, or `N`, matches any.
+    pub fn classify(
         &self,
         record: &rust_htslib::bam::Record,
         bases: &[u8],
-        cigar: &[rust_htslib::bam::record::Cigar],
+        cigar: &[Cigar],
         contig: &[u8],
         min_base_quality: u8,
-    ) -> Option<Sum> {
+    ) -> ReadAllele {
+        self.classify_with(record, bases, cigar, contig, min_base_quality, NEAREST_ALLELE)
+    }
+
+    /// [`HaplotypeAlleles::classify`], reading the nearest allele of a read matching none
+    /// exactly only with `nearest`.
+    fn classify_with(
+        &self,
+        record: &rust_htslib::bam::Record,
+        bases: &[u8],
+        cigar: &[Cigar],
+        contig: &[u8],
+        min_base_quality: u8,
+        nearest: bool,
+    ) -> ReadAllele {
         if bases.is_empty() {
-            return None;
+            return ReadAllele::NotRead;
         }
-        let Segment { query: segment, span, free_left, free_right } =
-            Segment::between(cigar, record.pos(), self.first, self.last)?;
+        let Some(Segment { query: segment, span, free_left, free_right }) =
+            Segment::between(cigar, record.pos(), self.first, self.last)
+        else {
+            return ReadAllele::NotRead;
+        };
         if free_left && free_right {
-            return None;
+            return ReadAllele::NotRead;
         }
         // A read that stops in the flank beside its anchor has the bases every candidate has.
         let (window_beg, window_end) = self.window;
         if (free_left && span.0 >= window_end) || (free_right && span.1 <= window_beg) {
-            return None;
+            return ReadAllele::NotRead;
         }
         let qualities = record.qual();
-        let read = bases.get(segment.clone())?;
+        let Some(read) = bases.get(segment.clone()) else {
+            return ReadAllele::NotRead;
+        };
         // A missing quality string is stored as 0xff, and does not make a base match any.
         let wild: SmallVec<[bool; 128]> = segment
             .zip(read)
@@ -174,16 +222,14 @@ impl HaplotypeAlleles {
                 base.eq_ignore_ascii_case(&b'N') || (quality < min_base_quality && quality != 0xff)
             })
             .collect();
-        let flanks = self.flanks(contig);
-        self.assign(read, &wild, flanks, NEAREST_ALLELE, (free_left, free_right))
-            .map(|candidate| self.haplotypes[candidate].1)
+        self.assign(read, &wild, self.flanks(contig), nearest, (free_left, free_right))
     }
 
-    /// The candidate a read segment `read` is (by index), where `wild` marks the bases that match
-    /// any, and each candidate is its bases over the window between the `flanks` (see
-    /// [`HaplotypeAlleles::flanks`]): the one it matches exactly; else, with `nearest`, the one at
-    /// the strictly smallest edit distance within [`MAX_EDIT_DISTANCE`]; else `None`. A read
-    /// matching several exactly is `None`.
+    /// The allele of a read segment `read`, by record allele index (see [`ReadAllele`]), where
+    /// `wild` marks the bases that match any, and each candidate is its bases over the window
+    /// between the `flanks` (see [`HaplotypeAlleles::flanks`]): every candidate it matches
+    /// exactly; else, with `nearest`, every one at the smallest edit distance within
+    /// [`MAX_EDIT_DISTANCE`]; else no match.
     ///
     /// The read is `free` at its left or right end (not both) if it is not aligned at that
     /// anchor. It is then lined up with each candidate at its other end, and compared over the
@@ -197,7 +243,8 @@ impl HaplotypeAlleles {
         (left, right): (&[u8], &[u8]),
         nearest: bool,
         (free_left, free_right): (bool, bool),
-    ) -> Option<usize> {
+    ) -> ReadAllele {
+        let no_match = ReadAllele::NoMatch { anchored: !(free_left || free_right) };
         // Whether the read's bases from `at` on (up to `end`, backwards) are `bases`, as far as
         // both reach.
         let same =
@@ -223,13 +270,18 @@ impl HaplotypeAlleles {
                     && from(window, right)
             }
         };
-        let mut exact =
-            self.haplotypes.iter().enumerate().filter(|(_, (haplotype, _))| matches(haplotype));
-        match (exact.next(), exact.next()) {
-            (Some((candidate, _)), None) => return Some(candidate),
-            (Some(_), Some(_)) => return None,
-            (None, _) if !nearest => return None,
-            (None, _) => {}
+        let exact: SmallVec<[u32; 2]> = self
+            .haplotypes
+            .iter()
+            .filter(|(haplotype, _)| matches(haplotype))
+            .map(|&(_, index)| index)
+            .collect();
+        // A read matching several exactly is tied between them, and is not compared further.
+        if !exact.is_empty() {
+            return ReadAllele::Exact(exact);
+        }
+        if !nearest {
+            return no_match;
         }
         // A read free at its left end is compared from its right end backwards.
         let reversed: Option<(Vec<u8>, Vec<bool>)> = free_left
@@ -237,10 +289,17 @@ impl HaplotypeAlleles {
         let (read, wild) = reversed
             .as_ref()
             .map_or((read, wild), |(read, wild)| (read.as_slice(), wild.as_slice()));
-        let mut best: Option<(usize, usize)> = None;
-        let mut tied = false;
+        let mut best: Option<usize> = None;
+        let mut nearest: SmallVec<[u32; 2]> = SmallVec::new();
         let mut whole = Vec::new();
-        for (candidate, (haplotype, _)) in self.haplotypes.iter().enumerate() {
+        let anchored = !(free_left || free_right);
+        for (haplotype, index) in &self.haplotypes {
+            // A read aligned at both anchors is compared with the whole candidate, so one whose
+            // length is too far from the candidate's is not within the bound: skip copying it.
+            let candidate = left.len() + haplotype.len() + right.len();
+            if anchored && read.len().abs_diff(candidate) > MAX_EDIT_DISTANCE {
+                continue;
+            }
             whole.clear();
             whole.extend(left.iter().chain(haplotype).chain(right).map(u8::to_ascii_uppercase));
             if free_left {
@@ -251,12 +310,16 @@ impl HaplotypeAlleles {
                 continue;
             };
             match best {
-                Some((_, nearest)) if distance > nearest => {}
-                Some((_, nearest)) if distance == nearest => tied = true,
-                _ => (best, tied) = (Some((candidate, distance)), false),
+                Some(smallest) if distance > smallest => {}
+                Some(smallest) if distance == smallest => nearest.push(*index),
+                _ => {
+                    best = Some(distance);
+                    nearest.clear();
+                    nearest.push(*index);
+                }
             }
         }
-        best.filter(|_| !tied).map(|(candidate, _)| candidate)
+        if nearest.is_empty() { no_match } else { ReadAllele::Nearest(nearest) }
     }
 }
 
@@ -502,26 +565,39 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::read_annotations::{Sum, annotation_sum};
+    use crate::vcf_source::counts_allele;
 
-    /// The alleles of a record on `contig` given as `REF>ALT1,ALT2` with the `called` ALTs.
-    fn alleles(
-        contig: &str,
-        pos: u64,
-        record: &str,
-        called: &[u32],
-        flank: u64,
-    ) -> HaplotypeAlleles {
+    /// The alleles of a record on `contig` given as `REF>ALT1,ALT2`.
+    fn alleles(contig: &str, pos: u64, record: &str, flank: u64) -> HaplotypeAlleles {
         let (reference, alts) = record.split_once('>').unwrap();
         let alts: Vec<&str> = alts.split(',').collect();
-        HaplotypeAlleles::of_record(
-            contig.as_bytes(),
-            pos,
-            reference.as_bytes(),
-            &alts,
-            |index| called.contains(&index),
-            flank,
-        )
-        .unwrap()
+        HaplotypeAlleles::of_record(contig.as_bytes(), pos, reference.as_bytes(), &alts, flank)
+            .unwrap()
+    }
+
+    /// `nearest` for the reader with the nearest-allele step.
+    const NEAREST: bool = true;
+    /// `nearest` for the reader with exact matches only.
+    const EXACT_ONLY: bool = false;
+
+    /// The single candidate, by record allele index, [`HaplotypeAlleles::assign`] gives a read
+    /// segment, or `None` if it gives none or several.
+    fn assigned_with(
+        alleles: &HaplotypeAlleles,
+        read: &[u8],
+        wild: &[bool],
+        flanks: (&[u8], &[u8]),
+        nearest: bool,
+        free: (bool, bool),
+    ) -> Option<u32> {
+        match alleles.assign(read, wild, flanks, nearest, free) {
+            ReadAllele::Exact(indices) | ReadAllele::Nearest(indices) => match indices.as_slice() {
+                &[index] => Some(index),
+                _ => None,
+            },
+            ReadAllele::NotRead | ReadAllele::NoMatch { .. } => None,
+        }
     }
 
     /// The candidate a read segment of `read` (no wildcards) on `contig`, aligned at both anchors,
@@ -531,7 +607,7 @@ mod tests {
         contig: &str,
         read: &str,
         nearest: bool,
-    ) -> Option<usize> {
+    ) -> Option<u32> {
         assigned_free(alleles, contig, read, nearest, (false, false))
     }
 
@@ -542,9 +618,9 @@ mod tests {
         read: &str,
         nearest: bool,
         free: (bool, bool),
-    ) -> Option<usize> {
+    ) -> Option<u32> {
         let flanks = alleles.flanks(contig.as_bytes());
-        alleles.assign(read.as_bytes(), &vec![false; read.len()], flanks, nearest, free)
+        assigned_with(alleles, read.as_bytes(), &vec![false; read.len()], flanks, nearest, free)
     }
 
     /// A candidate's bases strictly between the anchors, its flank bases included.
@@ -600,28 +676,33 @@ mod tests {
         // CAAAAGT>CAAAGT,CAAAA over C A4 (GT)6: the A deletion's run and the GT deletion's.
         let contig = format!("{}CAAAA{}{}", "CGTC".repeat(5), "GT".repeat(6), "CATG".repeat(5));
         // The A run is [21, 25), the GT run [25, 37): the window is [20, 37).
-        let both = alleles(&contig, 21, "CAAAAGT>CAAAGT,CAAAA", &[1, 2], 1);
-        assert_eq!((both.first, both.last), (19, 37));
+        let both = alleles(&contig, 21, "CAAAAGT>CAAAGT,CAAAA", 1);
+        assert_eq!(both.anchors(), (19, 37));
         assert_eq!(both.haplotypes.len(), 3);
         // A run of MAX_WINDOW As: the window (the padding C and the run) is one base too long.
         let long = format!("C{}G", "A".repeat(MAX_WINDOW as usize));
-        let record = HaplotypeAlleles::of_record(long.as_bytes(), 1, b"CA", &["C"], |_| true, 5);
+        let record = HaplotypeAlleles::of_record(long.as_bytes(), 1, b"CA", &["C"], 5);
         assert!(record.is_none());
         let fits = format!("C{}G", "A".repeat(MAX_WINDOW as usize - 1));
-        assert!(
-            HaplotypeAlleles::of_record(fits.as_bytes(), 1, b"CA", &["C"], |_| true, 5).is_some()
-        );
+        assert!(HaplotypeAlleles::of_record(fits.as_bytes(), 1, b"CA", &["C"], 5).is_some());
         // A flank of 0 would put the anchors inside the window.
-        assert!(HaplotypeAlleles::of_record(b"CAGTG", 3, b"G", &["T"], |_| true, 0).is_none());
+        assert!(HaplotypeAlleles::of_record(b"CAGTG", 3, b"G", &["T"], 0).is_none());
     }
 
     /// `*` and symbolic alleles are not candidates; called ALTs go to the ALT sum.
     #[test]
     fn candidates_are_the_sequence_alleles() {
         let contig = "CGTCAGTCCGTC";
-        let record = alleles(contig, 6, "G>T,*,<NON_REF>,C", &[1, 2], 2);
-        let sums: Vec<Sum> = record.haplotypes.iter().map(|(_, sum)| *sum).collect();
-        assert_eq!(sums, [Sum::Ref, Sum::Alt, Sum::Neither]);
+        let record = alleles(contig, 6, "G>T,*,<NON_REF>,C", 2);
+        // Each candidate is held by its index in the record: the C is the fourth ALT.
+        let indices: Vec<u32> = record.haplotypes.iter().map(|(_, index)| *index).collect();
+        assert_eq!(indices, [0, 1, 4]);
+        let called = |index: u32| [1, 2].contains(&index);
+        let sums: Vec<Option<Sum>> = indices
+            .iter()
+            .map(|&index| annotation_sum(&ReadAllele::Exact(smallvec::smallvec![index]), called))
+            .collect();
+        assert_eq!(sums, [Some(Sum::Ref), Some(Sum::Alt), Some(Sum::Neither)]);
         let bases: Vec<String> = (0..3).map(|index| whole(&record, contig, index)).collect();
         // Strictly between the anchors (two bases out), one base on each side of the SNP.
         assert_eq!(bases, ["AGT", "ATT", "ACT"]);
@@ -635,11 +716,11 @@ mod tests {
         let contig = "CGTCAAAAGTCC";
         // A>AT,AG over C A4 G with a flank of 1: the anchors abut the window, and the haplotypes
         // are the window alone.
-        let record = alleles(contig, 5, "A>AT,AG", &[1], 1);
+        let record = alleles(contig, 5, "A>AT,AG", 1);
         let haplotype = |index: usize| whole(&record, contig, index);
         assert_eq!(haplotype(1).len(), haplotype(0).len() + 1);
-        for (index, _) in record.haplotypes.iter().enumerate() {
-            assert_eq!(assigned(&record, contig, &haplotype(index), true), Some(index));
+        for (position, &(_, index)) in record.haplotypes.iter().enumerate() {
+            assert_eq!(assigned(&record, contig, &haplotype(position), NEAREST), Some(index));
         }
         // A wildcard for the inserted base matches AT and AG.
         let read = haplotype(1);
@@ -647,7 +728,8 @@ mod tests {
         let inserted = read.find('T').unwrap();
         wild[inserted] = true;
         let flanks = record.flanks(contig.as_bytes());
-        assert_eq!(record.assign(read.as_bytes(), &wild, flanks, true, (false, false)), None);
+        let anchored = (false, false);
+        assert_eq!(assigned_with(&record, read.as_bytes(), &wild, flanks, NEAREST, anchored), None);
     }
 
     /// The nearest allele within two edits, strictly nearer than the others.
@@ -655,28 +737,28 @@ mod tests {
     fn a_read_matching_nothing_is_its_strictly_nearest_allele() {
         let contig = "GCGTCAAAAAGTCCATG";
         // CA>C over the A5 run: REF and the one-A deletion.
-        let record = alleles(contig, 5, "CA>C", &[1], 2);
+        let record = alleles(contig, 5, "CA>C", 2);
         let (reference, deletion) = (whole(&record, contig, 0), whole(&record, contig, 1));
         // A sequencing error in a flank base of a deletion read: one edit from it, two from REF.
         let mut error = deletion.clone().into_bytes();
         error[0] = b'A';
         let error = String::from_utf8(error).unwrap();
-        assert_eq!(assigned(&record, contig, &error, true), Some(1));
-        assert_eq!(assigned(&record, contig, &error, false), None);
+        assert_eq!(assigned(&record, contig, &error, NEAREST), Some(1));
+        assert_eq!(assigned(&record, contig, &error, EXACT_ONLY), None);
         // Two As deleted (stutter): one edit from the deletion, two from REF.
         let stutter = deletion.replacen("AAAA", "AAA", 1);
-        assert_eq!(assigned(&record, contig, &stutter, true), Some(1));
+        assert_eq!(assigned(&record, contig, &stutter, NEAREST), Some(1));
         // An A inserted: one edit from REF, two from the deletion.
         let insertion = reference.replacen("AAAAA", "AAAAAA", 1);
-        assert_eq!(assigned(&record, contig, &insertion, true), Some(0));
+        assert_eq!(assigned(&record, contig, &insertion, NEAREST), Some(0));
         // More than two edits from every allele.
         let far = reference.replacen("AAAAA", "TTTTT", 1);
-        assert_eq!(assigned(&record, contig, &far, true), None);
+        assert_eq!(assigned(&record, contig, &far, NEAREST), None);
         // A>T,AT: a read inserting A is one edit from REF and from AT, and has neither.
         let contig = "CGTCAAAAAGTCCATG";
-        let record = alleles(contig, 5, "A>T,AT", &[1, 2], 2);
+        let record = alleles(contig, 5, "A>T,AT", 2);
         let inserted_a = whole(&record, contig, 0).replacen('A', "AA", 1);
-        assert_eq!(assigned(&record, contig, &inserted_a, true), None);
+        assert_eq!(assigned(&record, contig, &inserted_a, NEAREST), None);
     }
 
     /// A read free at one end is compared over the bases it has: one ending inside a repeat
@@ -687,7 +769,7 @@ mod tests {
         let contig = "GCGTCAAAAAGTCCATG";
         // CA>C over the A5 run (0-based 5 to 9), with a flank of 3: the haplotypes are
         // GT CAAAAA GT and GT CAAAA GT.
-        let record = alleles(contig, 5, "CA>C", &[1], 3);
+        let record = alleles(contig, 5, "CA>C", 3);
         let (reference, deletion) = (whole(&record, contig, 0), whole(&record, contig, 1));
         assert_eq!((reference.as_str(), deletion.as_str()), ("GTCAAAAAGT", "GTCAAAAGT"));
         let (left, right) = ((true, false), (false, true));
@@ -715,26 +797,28 @@ mod tests {
         }
         // A sequencing error in the flank: the deletion's read is one edit from it, and two from
         // the reference; without the nearest-allele step it has no allele.
-        assert_eq!(assigned_free(&record, contig, "TTCAAAAG", true, right), Some(1));
-        assert_eq!(assigned_free(&record, contig, "TTCAAAAG", false, right), None);
-        assert_eq!(assigned_free(&record, contig, "CAAAAGA", true, left), Some(1));
+        assert_eq!(assigned_free(&record, contig, "TTCAAAAG", NEAREST, right), Some(1));
+        assert_eq!(assigned_free(&record, contig, "TTCAAAAG", EXACT_ONLY, right), None);
+        assert_eq!(assigned_free(&record, contig, "CAAAAGA", NEAREST, left), Some(1));
         // An error in a read ending inside the run leaves it as near to both.
-        assert_eq!(assigned_free(&record, contig, "TTCAAA", true, right), None);
-        assert_eq!(assigned_free(&record, contig, "AAAGA", true, left), None);
+        assert_eq!(assigned_free(&record, contig, "TTCAAA", NEAREST, right), None);
+        assert_eq!(assigned_free(&record, contig, "AAAGA", NEAREST, left), None);
         // A SNP read from its first base, or to it.
         let contig = "CGTCAGTCCGTC";
-        let snp = alleles(contig, 6, "G>T", &[1], 3);
+        let snp = alleles(contig, 6, "G>T", 3);
         assert_eq!(whole(&snp, contig, 0), "CAGTC");
-        assert_eq!(assigned_free(&snp, contig, "TTC", false, left), Some(1));
-        assert_eq!(assigned_free(&snp, contig, "CAG", false, right), Some(0));
-        assert_eq!(assigned_free(&snp, contig, "TC", false, left), None);
+        assert_eq!(assigned_free(&snp, contig, "TTC", EXACT_ONLY, left), Some(1));
+        assert_eq!(assigned_free(&snp, contig, "CAG", EXACT_ONLY, right), Some(0));
+        assert_eq!(assigned_free(&snp, contig, "TC", EXACT_ONLY, left), None);
         // Another base at the SNP is as near to both alleles.
-        assert_eq!(assigned_free(&snp, contig, "CTC", true, left), None);
+        assert_eq!(assigned_free(&snp, contig, "CTC", NEAREST, left), None);
     }
 
-    /// The sum of a read at 0-based `pos` with `cigar` and `bases` (every base of quality 30).
+    /// The sum of a read at 0-based `pos` with `cigar` and `bases` (every base of quality 30),
+    /// with the `called` ALTs.
     fn sum_of_read(
         alleles: &HaplotypeAlleles,
+        called: &[u32],
         contig: &str,
         pos: i64,
         cigar: &str,
@@ -744,7 +828,8 @@ mod tests {
         let mut record = rust_htslib::bam::Record::new();
         record.set(b"read", Some(&cigar), bases.as_bytes(), &vec![30; bases.len()]);
         record.set_pos(pos);
-        alleles.sum_of(&record, bases.as_bytes(), &cigar, contig.as_bytes(), 10)
+        let allele = alleles.classify(&record, bases.as_bytes(), &cigar, contig.as_bytes(), 10);
+        annotation_sum(&allele, |index| called.contains(&index))
     }
 
     /// A read free at one end has an allele only if it reaches the window from its anchor, by
@@ -754,12 +839,13 @@ mod tests {
     fn a_read_free_at_one_end_must_reach_the_window() {
         // A>G at 0-based 5 with a flank of 5: the anchors are the first and last bases.
         let contig = "CGTACATTTTC";
-        let snp = alleles(contig, 6, "A>G", &[1], 5);
-        let only_reference = alleles(contig, 6, "A>*", &[], 5);
+        let snp = alleles(contig, 6, "A>G", 5);
+        let only_reference = alleles(contig, 6, "A>*", 5);
         assert_eq!(only_reference.haplotypes.len(), 1);
-        for record in [&snp, &only_reference] {
-            let sum =
-                |pos: i64, cigar: &str, bases: &str| sum_of_read(record, contig, pos, cigar, bases);
+        for (record, called) in [(&snp, &[1][..]), (&only_reference, &[][..])] {
+            let sum = |pos: i64, cigar: &str, bases: &str| {
+                sum_of_read(record, called, contig, pos, cigar, bases)
+            };
             // Ending, or starting, in the flank: the bases every candidate has.
             assert_eq!(sum(0, "5M", "CGTAC"), None);
             assert_eq!(sum(6, "5M", "TTTTC"), None);
@@ -774,23 +860,23 @@ mod tests {
         }
         // A T deleted in the other flank: with the reference as the only candidate the read is
         // its, but beside the SNP its A is as near to the alternate's fourth T, misread.
-        assert_eq!(sum_of_read(&only_reference, contig, 5, "4M1D1M", "ATTTC"), Some(Sum::Ref));
-        assert_eq!(sum_of_read(&snp, contig, 5, "4M1D1M", "ATTTC"), None);
+        assert_eq!(sum_of_read(&only_reference, &[], contig, 5, "4M1D1M", "ATTTC"), Some(Sum::Ref));
+        assert_eq!(sum_of_read(&snp, &[1], contig, 5, "4M1D1M", "ATTTC"), None);
         // The same reads with the alternate base, one of them one edit from it.
-        assert_eq!(sum_of_read(&snp, contig, 0, "6M", "CGTACG"), Some(Sum::Alt));
-        assert_eq!(sum_of_read(&snp, contig, 0, "1M1D4M", "CTACG"), Some(Sum::Alt));
+        assert_eq!(sum_of_read(&snp, &[1], contig, 0, "6M", "CGTACG"), Some(Sum::Alt));
+        assert_eq!(sum_of_read(&snp, &[1], contig, 0, "1M1D4M", "CTACG"), Some(Sum::Alt));
         // An insertion at the window's edge reaches it, and one in the flank does not: G>AAAG
         // at 0-based 3 with a flank of 3, by reads that end, or start, with the inserted bases.
         let contig = "CCCGTTT";
-        let insertion = alleles(contig, 4, "G>AAAG", &[1], 3);
-        assert_eq!(sum_of_read(&insertion, contig, 0, "3M3I", "CCCAAA"), Some(Sum::Alt));
-        assert_eq!(sum_of_read(&insertion, contig, 0, "2M3I", "CCAAA"), None);
-        assert_eq!(sum_of_read(&insertion, contig, 4, "3I3M", "AAGTTT"), Some(Sum::Alt));
-        assert_eq!(sum_of_read(&insertion, contig, 4, "1M3I2M", "TAAGTT"), None);
+        let insertion = alleles(contig, 4, "G>AAAG", 3);
+        assert_eq!(sum_of_read(&insertion, &[1], contig, 0, "3M3I", "CCCAAA"), Some(Sum::Alt));
+        assert_eq!(sum_of_read(&insertion, &[1], contig, 0, "2M3I", "CCAAA"), None);
+        assert_eq!(sum_of_read(&insertion, &[1], contig, 4, "3I3M", "AAGTTT"), Some(Sum::Alt));
+        assert_eq!(sum_of_read(&insertion, &[1], contig, 4, "1M3I2M", "TAAGTT"), None);
         let contig = "CGTACATTTTC";
         // Reaching the window by a soft-clipped base.
-        assert_eq!(sum_of_read(&snp, contig, 0, "5M1S", "CGTACG"), Some(Sum::Alt));
-        assert_eq!(sum_of_read(&snp, contig, 6, "1S5M", "GTTTTC"), Some(Sum::Alt));
+        assert_eq!(sum_of_read(&snp, &[1], contig, 0, "5M1S", "CGTACG"), Some(Sum::Alt));
+        assert_eq!(sum_of_read(&snp, &[1], contig, 6, "1S5M", "GTTTTC"), Some(Sum::Alt));
     }
 
     /// A base that matches any does so in a read free at its left end too, for the exact match
@@ -798,31 +884,28 @@ mod tests {
     #[test]
     fn wildcards_match_any_base_from_the_right_anchor() {
         let contig = "GCGTCAAAAAGTCCATG";
-        let record = alleles(contig, 5, "CA>C", &[1], 3);
+        let record = alleles(contig, 5, "CA>C", 3);
         let flanks = record.flanks(contig.as_bytes());
-        let free_left = (true, false);
-        let wild_first = |length: usize| {
-            let mut wild = vec![false; length];
-            wild[0] = true;
-            wild
+        // The single candidate of a read free at its left end, with no wildcard or its first
+        // base one.
+        let assigned = |read: &[u8], wild_first: bool, nearest: bool| {
+            let mut wild = vec![false; read.len()];
+            wild[0] = wild_first;
+            assigned_with(&record, read, &wild, flanks, nearest, (true, false))
         };
         // T AAAA GT: the T is neither the deletion's C nor the reference's A, and as a wildcard
         // is both.
-        let read = b"TAAAAGT";
-        let exact = vec![false; read.len()];
-        assert_eq!(record.assign(read, &exact, flanks, false, free_left), None);
-        assert_eq!(record.assign(read, &wild_first(read.len()), flanks, false, free_left), None);
-        assert_eq!(record.assign(b"CAAAAGT", &wild_first(7), flanks, false, free_left), None);
+        assert_eq!(assigned(b"TAAAAGT", false, EXACT_ONLY), None);
+        assert_eq!(assigned(b"TAAAAGT", true, EXACT_ONLY), None);
+        assert_eq!(assigned(b"CAAAAGT", true, EXACT_ONLY), None);
         // CAAAA GA: an error in the flank. The read is one edit from the deletion and two from
         // the reference, whose A the C is not; as a wildcard the C is, and the read is as near
         // to both.
-        let read = b"CAAAAGA";
-        assert_eq!(record.assign(read, &vec![false; read.len()], flanks, true, free_left), Some(1));
-        assert_eq!(record.assign(read, &wild_first(read.len()), flanks, true, free_left), None);
+        assert_eq!(assigned(b"CAAAAGA", false, NEAREST), Some(1));
+        assert_eq!(assigned(b"CAAAAGA", true, NEAREST), None);
         // A CAAAT GA: three edits from the deletion, and two with the first base a wildcard.
-        let read = b"ACAAATGA";
-        assert_eq!(record.assign(read, &vec![false; read.len()], flanks, true, free_left), None);
-        assert_eq!(record.assign(read, &wild_first(read.len()), flanks, true, free_left), Some(1));
+        assert_eq!(assigned(b"ACAAATGA", false, NEAREST), None);
+        assert_eq!(assigned(b"ACAAATGA", true, NEAREST), Some(1));
     }
 
     #[rstest]
@@ -947,4 +1030,522 @@ mod tests {
             }
         }
     }
+
+    /// A record of the differential enumeration: `alts` of `reference` at 1-based `pos`.
+    struct Enumerated {
+        contig: &'static str,
+        pos: u64,
+        reference: String,
+        alts: Vec<String>,
+        flank: u64,
+    }
+
+    /// The records the reader is checked over: at every position of short contigs (one in lower
+    /// case), REFs of one and two bases with 1-3 ALTs among a same-length substitution (a SNP or
+    /// an MNP), an insertion, a deletion (an insertion of another base for a one-base REF), a
+    /// lower-case ALT, `*` and `<NON_REF>` interleaved, an ALT equal to REF, and duplicates; each
+    /// with a flank of 1 and of 2, so that windows reach past both ends of the contig.
+    fn enumerated_records() -> Vec<Enumerated> {
+        let flip = |allele: &str| -> String {
+            allele
+                .chars()
+                .map(|base| if base.eq_ignore_ascii_case(&'A') { 'C' } else { 'A' })
+                .collect()
+        };
+        let mut records = Vec::new();
+        for contig in ["CAAAC", "ACCAC", "caaac"] {
+            for start in 0..contig.len() {
+                for length in 1..=2.min(contig.len() - start) {
+                    let reference = contig[start..start + length].to_string();
+                    let substitution = flip(&reference);
+                    let insertion = format!("{reference}A");
+                    let deletion = if length == 2 {
+                        reference[..1].to_string()
+                    } else {
+                        format!("{reference}C")
+                    };
+                    let (star, non_ref) = ("*".to_string(), "<NON_REF>".to_string());
+                    let lists: Vec<Vec<String>> = vec![
+                        vec![substitution.clone()],
+                        vec![insertion.clone()],
+                        vec![deletion.clone()],
+                        vec![substitution.to_ascii_lowercase()],
+                        vec![substitution.clone(), insertion.clone()],
+                        vec![insertion.clone(), deletion.clone()],
+                        vec![star.clone(), substitution.clone()],
+                        vec![reference.clone(), insertion.clone()],
+                        vec![insertion.clone(), insertion.clone()],
+                        vec![substitution.clone(), star.clone(), insertion.clone()],
+                        vec![non_ref.clone(), deletion.clone(), substitution.clone()],
+                        vec![insertion.clone(), substitution.clone(), deletion.clone()],
+                        vec![substitution.clone(), substitution.clone(), non_ref.clone()],
+                    ];
+                    for alts in lists {
+                        for flank in [1, 2] {
+                            records.push(Enumerated {
+                                contig,
+                                pos: start as u64 + 1,
+                                reference: reference.clone(),
+                                alts: alts.clone(),
+                                flank,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        records
+    }
+
+    /// A read of the enumeration, with the base quality below which its bases match any.
+    struct EnumeratedRead {
+        record: rust_htslib::bam::Record,
+        cigar: rust_htslib::bam::record::CigarString,
+        bases: Vec<u8>,
+        min_base_quality: u8,
+        /// True if some of its bases match any (an `N`, or a quality below the minimum).
+        wild: bool,
+    }
+
+    /// The reads the reader is checked over, on a contig of `length` bases: every string of A
+    /// and C of up to five bases, at every position, aligned whole, soft-clipped at either end,
+    /// hard-clipped, and with a base inserted, a base deleted, or a reference skip at every
+    /// point; with no wildcards, a base of low quality, an `N`, missing qualities (0xff), or
+    /// every base below the base quality, by turns over the strings and CIGARs at each position
+    /// (and with the wildcard base by turns over the read); and reads with no bases (SEQ `*`).
+    fn enumerated_reads(length: usize) -> Vec<EnumeratedRead> {
+        use rust_htslib::bam::record::CigarString;
+        let mut reads = Vec::new();
+        for n in 1..=5usize {
+            for bits in 0..1usize << n {
+                let sequence: Vec<u8> = (0..n).map(|k| b"AC"[(bits >> k) & 1]).collect();
+                let mut cigars = vec![format!("{n}M"), format!("1H{n}M1H")];
+                if n >= 2 {
+                    cigars.push(format!("1S{}M", n - 1));
+                    cigars.push(format!("{}M1S", n - 1));
+                }
+                for split in 1..n {
+                    cigars.push(format!("{split}M1D{}M", n - split));
+                    cigars.push(format!("{split}M1N{}M", n - split));
+                    if n - split >= 2 {
+                        cigars.push(format!("{split}M1I{}M", n - split - 1));
+                    }
+                }
+                for (shape, cigar) in cigars.iter().enumerate() {
+                    let cigar = CigarString::try_from(cigar.as_str()).unwrap();
+                    for pos in 0..length {
+                        let (mut bases, mut qualities) = (sequence.clone(), vec![30u8; n]);
+                        let mut min_base_quality = 10;
+                        // The variant runs through every one at each position as the string and
+                        // the CIGAR change, and the wildcard base through the read.
+                        let at = (bits / 5 + shape + pos) % n;
+                        let variant = (bits + shape + pos) % 5;
+                        match variant {
+                            0 => {}
+                            1 => qualities[at] = 5,
+                            2 => qualities.fill(0xff),
+                            3 => bases[at] = b'N',
+                            _ => min_base_quality = 31,
+                        }
+                        let pos = pos as i64;
+                        let mut record = rust_htslib::bam::Record::new();
+                        record.set(b"read", Some(&cigar), &bases, &qualities);
+                        record.set_pos(pos);
+                        reads.push(EnumeratedRead {
+                            record,
+                            cigar: cigar.clone(),
+                            bases,
+                            min_base_quality,
+                            wild: matches!(variant, 1 | 3 | 4),
+                        });
+                    }
+                }
+            }
+        }
+        let cigar = CigarString::try_from("3M").unwrap();
+        for pos in 0..length as i64 {
+            let mut record = rust_htslib::bam::Record::new();
+            record.set(b"read", Some(&cigar), b"", b"");
+            record.set_pos(pos);
+            reads.push(EnumeratedRead {
+                record,
+                cigar: cigar.clone(),
+                bases: Vec::new(),
+                min_base_quality: 10,
+                wild: false,
+            });
+        }
+        reads
+    }
+
+    /// The sum of `check` over every record of [`enumerated_records`] and the reads of
+    /// [`enumerated_reads`], run over four chunks of the records on a pool of four threads (each
+    /// chunk with its own reads), so as not to crowd the other tests. A panic in `check` fails
+    /// the caller.
+    fn over_the_enumeration<T: Send + Default + std::ops::AddAssign>(
+        check: impl Fn(&Enumerated, &[EnumeratedRead]) -> T + Sync,
+    ) -> T {
+        use rayon::prelude::*;
+        let records = enumerated_records();
+        let threads = 4;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        let chunk = records.len().div_ceil(threads);
+        pool.install(|| {
+            records
+                .par_chunks(chunk)
+                .map(|records| {
+                    let reads = enumerated_reads(5);
+                    let mut total = T::default();
+                    for record in records {
+                        total += check(record, &reads);
+                    }
+                    total
+                })
+                .reduce(T::default, |mut total, other| {
+                    total += other;
+                    total
+                })
+        })
+    }
+
+    /// Reading a read's allele without the genotype, then mapping it to a sum by the called
+    /// ALTs, gives the sums the reader gave when it was built with the genotype: for every
+    /// subset of the ALTs called, and a genotype that is not a variant (which counts every ALT).
+    #[test]
+    fn classify_then_sum_matches_the_legacy_reader() {
+        use super::legacy::LegacyHaplotypeAlleles;
+        type Called = Box<dyn Fn(u32) -> bool>;
+        let compared = over_the_enumeration(|record, reads| {
+            let mut compared = 0usize;
+            let contig = record.contig.as_bytes();
+            let alts: Vec<&[u8]> = record.alts.iter().map(String::as_bytes).collect();
+            let n_alts = alts.len() as u32;
+            let mut calls: Vec<Called> = (0..1u32 << n_alts)
+                .map(|mask| Box::new(move |index: u32| (mask >> (index - 1)) & 1 == 1) as Called)
+                .collect();
+            calls.push(Box::new(|index| counts_allele([None, None], index)));
+            let reference = record.reference.as_bytes();
+            let new =
+                HaplotypeAlleles::of_record(contig, record.pos, reference, &alts, record.flank);
+            let legacy: Vec<Option<LegacyHaplotypeAlleles>> = calls
+                .iter()
+                .map(|called| {
+                    LegacyHaplotypeAlleles::of_record(
+                        contig,
+                        record.pos,
+                        reference,
+                        &alts,
+                        called,
+                        record.flank,
+                    )
+                })
+                .collect();
+            let context = format!(
+                "{}:{} {}>{} flank {}",
+                record.contig,
+                record.pos,
+                record.reference,
+                record.alts.join(","),
+                record.flank
+            );
+            let Some(new) = new else {
+                assert!(legacy.iter().all(Option::is_none), "{context}");
+                return 0;
+            };
+            let legacy: Vec<LegacyHaplotypeAlleles> =
+                legacy.into_iter().map(Option::unwrap).collect();
+            for old in &legacy {
+                assert_eq!(new.anchors(), (old.first, old.last), "{context}");
+                assert_eq!(new.window, old.window, "{context}");
+                let bases = |haplotypes: &mut dyn Iterator<Item = &Vec<u8>>| -> Vec<Vec<u8>> {
+                    haplotypes.cloned().collect()
+                };
+                assert_eq!(
+                    bases(&mut new.haplotypes.iter().map(|(bases, _)| bases)),
+                    bases(&mut old.haplotypes.iter().map(|(bases, _)| bases)),
+                    "{context}"
+                );
+            }
+            for read in reads {
+                for nearest in [false, true] {
+                    let allele = new.classify_with(
+                        &read.record,
+                        &read.bases,
+                        &read.cigar,
+                        contig,
+                        read.min_base_quality,
+                        nearest,
+                    );
+                    for (called, old) in calls.iter().zip(&legacy) {
+                        let expected = old.sum_of(
+                            &read.record,
+                            &read.bases,
+                            &read.cigar,
+                            contig,
+                            read.min_base_quality,
+                            nearest,
+                        );
+                        assert_eq!(
+                            annotation_sum(&allele, called),
+                            expected,
+                            "{context}: read at {} {} {:?} (min BQ {}), nearest {nearest}: \
+                             {allele:?}",
+                            read.record.pos(),
+                            read.cigar,
+                            String::from_utf8_lossy(&read.bases),
+                            read.min_base_quality,
+                        );
+                        compared += 1;
+                    }
+                }
+            }
+            compared
+        });
+        assert!(compared > 1_000_000, "{compared} comparisons");
+    }
+
+    /// The full dynamic programme of the Levenshtein distance between `read` and `haplotype`,
+    /// where a read base marked `wild` matches any base: `[i][j]` is the distance between the
+    /// read's first `i` bases and the haplotype's first `j`.
+    fn full_distances(read: &[u8], wild: &[bool], haplotype: &[u8]) -> Vec<Vec<usize>> {
+        let mut table = vec![(0..=haplotype.len()).collect::<Vec<usize>>()];
+        for (i, (&base, &wild)) in read.iter().zip(wild).enumerate() {
+            let row = &table[i];
+            let mut next = vec![i + 1; haplotype.len() + 1];
+            for (j, &other) in haplotype.iter().enumerate() {
+                let matches = wild || base.eq_ignore_ascii_case(&other);
+                next[j + 1] = (row[j] + usize::from(!matches)).min(row[j + 1] + 1).min(next[j] + 1);
+            }
+            table.push(next);
+        }
+        table
+    }
+
+    /// The allele of a read by brute force, by record allele index: every candidate whose whole
+    /// bases between the anchors the read's segment matches base by base (from its aligned end,
+    /// as far as both reach, if it is free at the other); else every candidate at the smallest
+    /// full edit distance (with a free end, between one whole and the nearest prefix of the
+    /// other), if within [`MAX_EDIT_DISTANCE`] and with `nearest`; else no match.
+    fn brute_force_allele(
+        alleles: &HaplotypeAlleles,
+        reference: &[u8],
+        alts: &[&[u8]],
+        read: &EnumeratedRead,
+        contig: &[u8],
+        nearest: bool,
+    ) -> ReadAllele {
+        // The record index of each candidate, in the order the reader holds them.
+        let indices: Vec<u32> = std::iter::once(0)
+            .chain((1u32..).zip(alts).filter_map(|(index, alt)| {
+                (crate::alleles::is_sequence_allele(alt) && !alt.eq_ignore_ascii_case(reference))
+                    .then_some(index)
+            }))
+            .collect();
+        assert_eq!(indices.len(), alleles.haplotypes.len());
+        if read.bases.is_empty() {
+            return ReadAllele::NotRead;
+        }
+        let (first, last) = alleles.anchors();
+        let Some(Segment { query, span, free_left, free_right }) =
+            Segment::between(&read.cigar, read.record.pos(), first, last)
+        else {
+            return ReadAllele::NotRead;
+        };
+        let (window_beg, window_end) = alleles.window;
+        if (free_left && free_right)
+            || (free_left && span.0 >= window_end)
+            || (free_right && span.1 <= window_beg)
+        {
+            return ReadAllele::NotRead;
+        }
+        let Some(bases) = read.bases.get(query.clone()) else { return ReadAllele::NotRead };
+        let qualities = read.record.qual();
+        let wild: Vec<bool> = query
+            .zip(bases)
+            .map(|(at, &base)| {
+                let quality = qualities.get(at).copied().unwrap_or(0xff);
+                base.eq_ignore_ascii_case(&b'N')
+                    || (quality < read.min_base_quality && quality != 0xff)
+            })
+            .collect();
+        let (left, right) = alleles.flanks(contig);
+        let reverse = |bases: &[u8]| -> Vec<u8> {
+            if free_left { bases.iter().rev().copied().collect() } else { bases.to_vec() }
+        };
+        let (bases, wild): (Vec<u8>, Vec<bool>) = if free_left {
+            (bases.iter().rev().copied().collect(), wild.iter().rev().copied().collect())
+        } else {
+            (bases.to_vec(), wild)
+        };
+        let wholes: Vec<Vec<u8>> = alleles
+            .haplotypes
+            .iter()
+            .map(|(haplotype, _)| {
+                let whole: Vec<u8> = left.iter().chain(haplotype).chain(right).copied().collect();
+                reverse(&whole)
+            })
+            .collect();
+        let free = free_left || free_right;
+        let exact: SmallVec<[u32; 2]> = wholes
+            .iter()
+            .zip(&indices)
+            .filter(|(whole, _)| {
+                (free || bases.len() == whole.len())
+                    && bases
+                        .iter()
+                        .zip(&wild)
+                        .zip(whole.iter())
+                        .all(|((base, &wild), other)| wild || base.eq_ignore_ascii_case(other))
+            })
+            .map(|(_, &index)| index)
+            .collect();
+        if !exact.is_empty() {
+            return ReadAllele::Exact(exact);
+        }
+        if !nearest {
+            return ReadAllele::NoMatch { anchored: !free };
+        }
+        let distance = |whole: &[u8]| -> usize {
+            let table = full_distances(&bases, &wild, whole);
+            let (n, m) = (bases.len(), whole.len());
+            if free {
+                // The whole read against each prefix of the haplotype (the last row), and each
+                // prefix of the read against the whole haplotype (the last column).
+                let column = table.iter().map(|row| row[m]);
+                table[n].iter().copied().chain(column).min().unwrap()
+            } else {
+                table[n][m]
+            }
+        };
+        let distances: Vec<usize> = wholes.iter().map(|whole| distance(whole)).collect();
+        let smallest = *distances.iter().min().unwrap();
+        if smallest > MAX_EDIT_DISTANCE {
+            return ReadAllele::NoMatch { anchored: !free };
+        }
+        ReadAllele::Nearest(
+            distances
+                .iter()
+                .zip(&indices)
+                .filter(|(distance, _)| **distance == smallest)
+                .map(|(_, &index)| index)
+                .collect(),
+        )
+    }
+
+    /// The count of each outcome of [`HaplotypeAlleles::classify_with`], with and without
+    /// `nearest`.
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    struct Outcomes {
+        /// By `nearest` (false, true): not read, exact (one), exact (tied), nearest (one),
+        /// nearest (tied), no match (anchored), no match (free at an end), and an anchored read
+        /// tied exactly only by its wildcards.
+        counts: [[usize; 8]; 2],
+    }
+
+    impl std::ops::AddAssign for Outcomes {
+        fn add_assign(&mut self, other: Outcomes) {
+            for (mine, theirs) in self.counts.iter_mut().zip(other.counts) {
+                for (mine, theirs) in mine.iter_mut().zip(theirs) {
+                    *mine += theirs;
+                }
+            }
+        }
+    }
+
+    /// The candidates a read matches exactly, or is nearest to, are each one it matches (or is
+    /// as near to), by record allele index, with and without the nearest-allele step, over the
+    /// same records and reads as [`classify_then_sum_matches_the_legacy_reader`]; and the
+    /// enumeration reaches every outcome.
+    #[test]
+    fn classify_tie_sets_match_a_brute_force_oracle() {
+        let outcomes = over_the_enumeration(|record, reads| {
+            let mut outcomes = Outcomes::default();
+            let contig = record.contig.as_bytes();
+            let alts: Vec<&[u8]> = record.alts.iter().map(String::as_bytes).collect();
+            let reference = record.reference.as_bytes();
+            let Some(alleles) =
+                HaplotypeAlleles::of_record(contig, record.pos, reference, &alts, record.flank)
+            else {
+                return outcomes;
+            };
+            for read in reads {
+                for nearest in [false, true] {
+                    let allele = alleles.classify_with(
+                        &read.record,
+                        &read.bases,
+                        &read.cigar,
+                        contig,
+                        read.min_base_quality,
+                        nearest,
+                    );
+                    let expected =
+                        brute_force_allele(&alleles, reference, &alts, read, contig, nearest);
+                    assert_eq!(
+                        allele,
+                        expected,
+                        "{}:{} {}>{} flank {}: read at {} {} {:?} (min BQ {}), nearest {nearest}",
+                        record.contig,
+                        record.pos,
+                        record.reference,
+                        record.alts.join(","),
+                        record.flank,
+                        read.record.pos(),
+                        read.cigar,
+                        String::from_utf8_lossy(&read.bases),
+                        read.min_base_quality,
+                    );
+                    let counts = &mut outcomes.counts[usize::from(nearest)];
+                    let outcome = match &allele {
+                        ReadAllele::NotRead => 0,
+                        ReadAllele::Exact(set) if set.len() == 1 => 1,
+                        ReadAllele::Exact(_) => 2,
+                        ReadAllele::Nearest(set) if set.len() == 1 => 3,
+                        ReadAllele::Nearest(_) => 4,
+                        ReadAllele::NoMatch { anchored: true } => 5,
+                        ReadAllele::NoMatch { anchored: false } => 6,
+                    };
+                    counts[outcome] += 1;
+                    // An anchored read tied exactly by its wildcards, which it would not be
+                    // without them.
+                    if outcome == 2 && read.wild {
+                        let exact = EnumeratedRead {
+                            record: read.record.clone(),
+                            cigar: read.cigar.clone(),
+                            bases: read.bases.clone(),
+                            min_base_quality: 0,
+                            wild: false,
+                        };
+                        let (first, last) = alleles.anchors();
+                        let anchored =
+                            Segment::between(&read.cigar, read.record.pos(), first, last)
+                                .is_some_and(|segment| !(segment.free_left || segment.free_right));
+                        let without_wildcards =
+                            brute_force_allele(&alleles, reference, &alts, &exact, contig, nearest);
+                        let tied_without = matches!(
+                            without_wildcards,
+                            ReadAllele::Exact(set) if set.len() > 1
+                        );
+                        let untied = read.bases.iter().all(|&base| base != b'N') && !tied_without;
+                        counts[7] += usize::from(anchored && untied);
+                    }
+                }
+            }
+            outcomes
+        });
+        let [without, with] = outcomes.counts;
+        // Every outcome is reached with the nearest-allele step, and without it every one but a
+        // nearest allele.
+        assert!(with.iter().all(|&count| count > 0), "{outcomes:?}");
+        assert!(
+            without
+                .iter()
+                .enumerate()
+                .all(|(outcome, &count)| matches!(outcome, 3 | 4) == (count == 0)),
+            "{outcomes:?}"
+        );
+    }
 }
+
+/// The reader before the genotype was taken out of it, kept to check the reader against.
+#[cfg(test)]
+mod legacy;

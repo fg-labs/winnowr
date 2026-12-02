@@ -172,8 +172,8 @@ it against every allele's haplotype, as GATK's `AS_RAW_MQ` compares reads with h
 - **The allele.** A read matching exactly one candidate has that allele (a base below base quality
   10, or `N`, matches any base); a read matching more than one is uninformative. A read matching
   none has the allele at the strictly smallest edit distance, if it is at most 2 (e.g. a read with
-  a sequencing error, or a stutter read one repeat unit from the called allele); otherwise it has
-  none.
+  a sequencing error, or a stutter read one repeat unit of one or two bases from the called
+  allele; a unit of three or more bases is more than two edits); otherwise it has none.
 
 Unit edit costs can tie where HaplotypeCaller's likelihoods would not: in `A>T,AT`, a read
 inserting `A` is one edit from both REF and `AT`, and counts for neither (GATK would credit `AT`).
@@ -187,9 +187,11 @@ alleles: it counts for one only if it is uniquely nearest, within two edits. The
 of a read whose alignment ends between the anchors are compared as any bases are, as far as the
 other anchor, so a read whose clipped bases there are not the allele's (an adapter, or a chimeric
 read) has an allele only if it is within two edits of one. Clipped bases past that anchor are not
-compared. Indel records without a pure
-insertion or deletion allele (e.g. `CA>GTT,GA`) are read too, though [`winnowr
-pileup`](../tools/pileup.md), whose counts are unchanged, gives them no row.
+compared. Indel records without a pure insertion or deletion allele (e.g. `CA>GTT,GA`) are read
+too, though [`winnowr pileup`](../tools/pileup.md) gives them no row with its default allele
+reader (`alleles=length`), and counts them only when its indel alleles are read the same way
+(`alleles=haplotype`, for a record whose window is at most 300 bases; see [Pileup
+features](pileup.md)).
 
 A call at which no read is counted has no `mq` or `as_alt_frac`, and a `dp_norm` of 0. When more
 than half of the calls have no read counted, their median depth is 0, and `dp_norm` is missing for
@@ -225,9 +227,12 @@ where it takes the reads counted). Pileup evidence still counts at most 600 read
 alleles (and records a 601st read as overflow), and repeat-length evidence still measures at most
 600 reads, whatever the cap. When `score` measures the annotations and the pileup evidence in one
 pass, the annotations go on counting reads after the pileup evidence is full, or stop before it,
-without changing the pileup counts. A cap below 600 changes the features, but seldom reads fewer
-reads: most calls are read until their pileup counts, which the same pass measures even when no
-pileup evidence is written, are full.
+without changing the pileup counts. A cap below 600 changes the features. When no pileup evidence
+is measured, the pass counts no pileup evidence and has no pileup cap: it closes a call once its
+annotation sums are full, so a cap below 600 reads fewer reads. When the pileup evidence is measured
+in the same pass (its `bqN` and `flankN` are the alignment settings'), a call is read until both its
+pileup counts and its annotation sums are full; otherwise the annotations' pass stops at its cap,
+and the pileup evidence is read in a pass of its own.
 
 The flank sets both the bases beside a call within which a read counts, and how far beyond each
 end of the allele window the anchors are, between which a read is compared with each allele.
@@ -467,7 +472,7 @@ On the 878,074 indel calls where all three have a value, the haplotype reader ag
 the length-based reader and 0.838, 0.073 and 75.5% without the nearest-allele step), and it gives
 a value at 57,551 more indel calls (records without a pure insertion or deletion allele, and reads
 the old windows did not anchor). chr20 alone gives the same ordering. The `pileup` rows on chr20
-were identical before and after.
+(read with the default `alleles=length`) were identical before and after.
 
 Reads whose alignment ends between the anchors, and their soft-clipped bases, account for much of
 that agreement. Reading only the reads aligned at both anchors, the haplotype reader agreed less

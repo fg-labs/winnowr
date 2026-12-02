@@ -16,9 +16,19 @@
 //! length change across the tract is compared with each allele's (0 for the reference), so an
 //! indel placed anywhere in the tract counts. When an indel record also has an alternate as long
 //! as the reference (e.g. `A>T,AT`), a read without a length change is read by its bases where
-//! that alternate substitutes them. Reads with neither allele count as "other". The read
-//! annotations' allele sums (see [`MapqSums`]) read alleles otherwise, by matching each read
-//! against every allele's haplotype (see [`crate::haplotype_alleles`]).
+//! that alternate substitutes them. Reads with neither allele count as "other".
+//!
+//! That is the default, `alleles=length`. Under `alleles=haplotype`, an indel record's allele is
+//! read as the read annotations' allele sums (see [`MapqSums`]) read it, by matching each read
+//! against every allele's haplotype (see [`crate::haplotype_alleles`]): a read matching only REF,
+//! or only ALTs (exactly, or else at the strictly smallest edit distance, within two edits), is
+//! that allele; one aligned at both anchors and more than two edits from every allele is
+//! "other"; and one as near to REF as to an ALT, or free at an end and matching none, is not
+//! counted (see [`pileup_allele`]). An indel record without a pure insertion or deletion allele
+//! is then counted too, and one whose window is too long to read (see
+//! [`crate::haplotype_alleles::MAX_WINDOW`]) is read as under `alleles=length` (by its length, or
+//! not at all without a pure insertion or deletion allele). SNP records are read alike under
+//! both. The read annotations always read alleles by their haplotypes.
 //!
 //! Every read is counted, so the two reads of a fragment whose mates overlap a site count twice
 //! (as in HaplotypeCaller's mapping-quality sums, which count both mates).
@@ -33,15 +43,15 @@ use crate::alignment_provenance::AlignmentProvenance;
 use crate::alleles::{Genotype, length_change, variant_type_of};
 use crate::common::{PhaseTimer, VariantType};
 use crate::evidence::{Evidence, EvidenceTables, write_table};
-use crate::haplotype_alleles::{HaplotypeAlleles, Sum};
+use crate::haplotype_alleles::{HaplotypeAlleles, ReadAllele};
 use crate::read_annotations::{
-    LEGACY_MAX_READS, MapqSums, ReadAnnotationOptions, UNAVAILABLE_MAPQ,
+    LEGACY_MAX_READS, MapqSums, ReadAnnotationOptions, Sum, UNAVAILABLE_MAPQ, annotation_sum,
 };
 use crate::read_pass::{
     MAX_READS, ReadInputs, SweepSites, anchored_length, query_position_at, run_shards,
     sweep_clusters,
 };
-use crate::read_settings::ReadSettings;
+use crate::read_settings::{ExtraSetting, ReadSettings};
 use crate::strlen::{tract_of_record, tract_window};
 use crate::vcf_source::{CalledAlts, called_alts, counts_allele};
 
@@ -72,26 +82,69 @@ pub const HIGH_MAPQ: u8 = 20;
 
 pub use crate::read_settings::{FLANK, MIN_BASE_QUALITY};
 
+/// How an indel record's alleles are read from a read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PileupAlleles {
+    /// By the read's length change across the repeat tract (`alleles=length`).
+    #[default]
+    Length,
+    /// By matching the read against every allele's haplotype (`alleles=haplotype`).
+    Haplotype,
+}
+
+impl fmt::Display for PileupAlleles {
+    /// The value of the `alleles=` setting: `length` or `haplotype`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            PileupAlleles::Length => "length",
+            PileupAlleles::Haplotype => "haplotype",
+        })
+    }
+}
+
+impl std::str::FromStr for PileupAlleles {
+    type Err = anyhow::Error;
+
+    /// Parses the value of the `alleles=` setting, as [`fmt::Display`] writes it.
+    fn from_str(text: &str) -> Result<Self> {
+        match text {
+            "length" => Ok(PileupAlleles::Length),
+            "haplotype" => Ok(PileupAlleles::Haplotype),
+            _ => bail!("expected length or haplotype"),
+        }
+    }
+}
+
 /// How reads are binned and which of their bases count.
 ///
 /// Written as comma-separated settings (see [`fmt::Display`] and [`std::str::FromStr`]), e.g.
-/// `mapq20,bq10,flank5`, in pileup tables, feature tables and models.
+/// `mapq20,bq10,flank5`, in pileup tables, feature tables and models. The default `alleles=length`
+/// is not written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PileupOptions {
     /// Reads with MAPQ at least this are in the high bin; reads with MAPQ from 1 to one less are
     /// in the low bin, and reads with MAPQ 0 in their own.
     pub high_mapq: u8,
-    /// The base quality a SNP base needs to be counted.
+    /// The base quality a SNP base needs to be counted. Under `alleles=haplotype`, an indel
+    /// read's base below it matches any allele's base.
     pub min_base_quality: u8,
-    /// The aligned bases an indel read needs outside each end of the repeat tract.
+    /// The aligned bases an indel read needs outside each end of the repeat tract. Under
+    /// `alleles=haplotype`, the distance of the anchors from the indel's window.
     pub flank: u64,
+    /// How an indel record's alleles are read from a read.
+    pub alleles: PileupAlleles,
 }
 
 impl Default for PileupOptions {
     /// The high bin from MAPQ [`HIGH_MAPQ`], base quality [`MIN_BASE_QUALITY`] and [`FLANK`]
     /// flank bases.
     fn default() -> Self {
-        PileupOptions { high_mapq: HIGH_MAPQ, min_base_quality: MIN_BASE_QUALITY, flank: FLANK }
+        PileupOptions {
+            high_mapq: HIGH_MAPQ,
+            min_base_quality: MIN_BASE_QUALITY,
+            flank: FLANK,
+            alleles: PileupAlleles::default(),
+        }
     }
 }
 
@@ -117,26 +170,41 @@ impl PileupOptions {
         }
     }
 
-    /// The pileup settings that read alleles as read annotations do (with the default MAPQ bins,
-    /// which the annotations do not use).
+    /// The pileup settings that share the read annotations' base quality and flank, so that one
+    /// pass over the reads can measure both (see [`PileupOptions::shares_reads_with`]), with the
+    /// default MAPQ bins (which the annotations do not use) and `alleles=length`, whatever the
+    /// default allele reader. The annotations always read a read's allele by its haplotypes; a
+    /// shared pass classifies each read's allele once for both only under `alleles=haplotype`.
     #[must_use]
-    pub fn reading_alleles_as(annotations: &ReadAnnotationOptions) -> Self {
+    pub fn sharing_reads_with(annotations: &ReadAnnotationOptions) -> Self {
         let (min_base_quality, flank) = annotations.settings.alleles_key();
-        PileupOptions { min_base_quality, flank, ..PileupOptions::default() }
+        PileupOptions {
+            min_base_quality,
+            flank,
+            alleles: PileupAlleles::Length,
+            ..PileupOptions::default()
+        }
     }
 
-    /// True if the pileup reads alleles with the read annotations' base quality and flank, so
-    /// that one pass over the reads can measure both (each still classifies alleles its own way).
+    /// True if the pileup has the read annotations' base quality and flank, so that one pass over
+    /// the reads can measure both. Under `alleles=haplotype` the pass also classifies each read's
+    /// allele once for both (neither reads it with the genotype), and each maps it in its own way;
+    /// under `alleles=length` the pileup reads an indel read by its length.
     #[must_use]
-    pub fn reads_alleles_as(&self, annotations: &ReadAnnotationOptions) -> bool {
+    pub fn shares_reads_with(&self, annotations: &ReadAnnotationOptions) -> bool {
         self.settings().alleles_key() == annotations.settings.alleles_key()
     }
 }
 
 impl fmt::Display for PileupOptions {
-    /// Every setting, as [`std::str::FromStr`] parses it back: e.g. `mapq20,bq10,flank5`.
+    /// Every setting but the default `alleles=length`, as [`std::str::FromStr`] parses it back:
+    /// e.g. `mapq20,bq10,flank5` or `mapq20,bq10,flank5,alleles=haplotype`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.settings().fmt(f)
+        self.settings().fmt(f)?;
+        match self.alleles {
+            PileupAlleles::Length => Ok(()),
+            PileupAlleles::Haplotype => write!(f, ",alleles={}", self.alleles),
+        }
     }
 }
 
@@ -144,9 +212,23 @@ impl std::str::FromStr for PileupOptions {
     type Err = anyhow::Error;
 
     /// Parses comma-separated settings over the defaults: `mapqN` (the high bin's lowest MAPQ),
-    /// `bqN` and `flankN` (`default` alone is the defaults).
+    /// `bqN`, `flankN` and `alleles=length|haplotype` (`default` alone is the defaults).
     fn from_str(text: &str) -> Result<Self> {
-        let settings = PileupOptions::default().settings().parse_over(text, "pileup")?;
+        // A settings text without `alleles=` (as older builds wrote it, and as `Display` writes
+        // the length reader) means `alleles=length`, whatever the default reader becomes.
+        let mut alleles = PileupAlleles::Length;
+        let parse_alleles = |value: &str, item: &str| {
+            alleles = value
+                .parse()
+                .map_err(|error| anyhow::anyhow!("bad allele reader in {item}: {error}"))?;
+            Ok(())
+        };
+        let settings = PileupOptions::default().settings().parse_over_with(
+            text,
+            "pileup",
+            Some(ExtraSetting { prefix: "alleles=", label: "alleles=length|haplotype" }),
+            parse_alleles,
+        )?;
         if settings.mapq < 2 {
             bail!("the high MAPQ bin must start at 2 or more, so that the low bin is not empty");
         }
@@ -154,6 +236,7 @@ impl std::str::FromStr for PileupOptions {
             high_mapq: settings.mapq,
             min_base_quality: settings.min_base_quality,
             flank: settings.flank,
+            alleles,
         })
     }
 }
@@ -377,6 +460,10 @@ enum SiteKind {
         /// `A>T,AT`), which tell apart the reads without a length change.
         same_length: Option<Substitutions>,
     },
+    /// An indel read with the haplotype reader (`alleles=haplotype`): the read's allele among
+    /// the record's candidate haplotypes, which its target holds (see [`Target::alleles`]), as
+    /// the pileup reads it (see [`pileup_allele`]).
+    Haplotype,
 }
 
 /// True if consecutive skipped reference bases cover the entire half-open annotation span.
@@ -419,8 +506,9 @@ struct Site {
 }
 
 impl Site {
-    /// The site of a SNP or indel record, or `None` for other records and indel records without a
-    /// pure insertion or deletion allele.
+    /// The site of a SNP or indel record read as `alleles=length` reads it, or `None` for other
+    /// records and indel records without a pure insertion or deletion allele (see
+    /// [`Target::of_record`] for `alleles=haplotype`).
     ///
     /// A SNP's alleles are its bases where any alternate allele substitutes one. An indel's are
     /// its length changes; when the record also has an alternate allele as long as the reference
@@ -496,15 +584,18 @@ impl Accumulator {
     }
 }
 
-/// The allele a read supports at a site ([`REF`], [`ALT`] or [`OTHER`]: an indel's by its length),
-/// or `None` if it does not cover the site (a substituted base deleted, not aligned or below the
-/// base quality; an indel tract the read does not span with its flanks). The read's literal SEQ
-/// bases are compared (a `=` is a mismatch).
-fn allele_of(
+/// The allele a read supports at a site ([`REF`], [`ALT`] or [`OTHER`]: an indel's by its length,
+/// or by its haplotype), or `None` if it does not cover the site (a substituted base deleted, not
+/// aligned or below the base quality; an indel tract the read does not span with its flanks) or
+/// its haplotype is not counted (see [`pileup_allele`]). SNP and length sites compare the read's
+/// literal SEQ bases (a `=` is a mismatch); a haplotype site takes the read's classification from
+/// `read_allele` (which reads `=` as the reference base).
+fn allele_of<'r>(
     site: &Site,
     record: &rust_htslib::bam::Record,
     cigar: &[rust_htslib::bam::record::Cigar],
     options: &PileupOptions,
+    read_allele: impl FnOnce() -> Option<&'r ReadAllele>,
 ) -> Option<usize> {
     match &site.kind {
         SiteKind::Snp(substitutions) => substitutions.allele_of(record, cigar, options),
@@ -522,6 +613,27 @@ fn allele_of(
                 Some(OTHER)
             }
         }
+        SiteKind::Haplotype => read_allele().and_then(pileup_allele),
+    }
+}
+
+/// The pileup's allele of a read classified by the haplotype reader: [`REF`] or [`ALT`] if the
+/// candidates it matches (exactly, or else at the smallest edit distance) are all REF or all
+/// ALTs, so that a read tied between two ALTs is ALT; [`OTHER`] if it matches none and is aligned
+/// at both anchors; or `None` if it is tied between REF and an ALT, matches none at a free end
+/// (it may be of an allele its bases do not reach), or cannot be read.
+fn pileup_allele(allele: &ReadAllele) -> Option<usize> {
+    match allele {
+        ReadAllele::Exact(candidates) | ReadAllele::Nearest(candidates) => {
+            let is_ref = |&index: &u32| index == 0;
+            match (candidates.iter().any(is_ref), candidates.iter().all(is_ref)) {
+                (true, true) => Some(REF),
+                (false, false) => Some(ALT),
+                _ => None,
+            }
+        }
+        ReadAllele::NoMatch { anchored: true } => Some(OTHER),
+        ReadAllele::NoMatch { anchored: false } | ReadAllele::NotRead => None,
     }
 }
 
@@ -568,33 +680,37 @@ fn resolve_reference_bases(
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Target {
     /// The site reads are counted at by allele, or `None` if the pileup cannot read the record's
-    /// alleles (see [`Site::of_record`]).
+    /// alleles (see [`Target::of_record`]) or the pass does not count reads (a
+    /// [`Pass::Annotations`] pass).
     site: Option<Site>,
     /// The read annotations to measure, or `None` if they are not measured.
     annotated: Option<Annotated>,
+    /// The record's candidate haplotypes, which both a haplotype site and the read annotations
+    /// read a read's allele from (one classification per read), or `None` if neither reads them
+    /// (a pileup-only target that is not an indel under `alleles=haplotype`) or the record's
+    /// alleles cannot be read (its equivalence window is too long; see
+    /// [`crate::haplotype_alleles::MAX_WINDOW`]).
+    alleles: Option<HaplotypeAlleles>,
 }
 
-/// The read annotations of a record: which reads are counted, and how their alleles are read.
+/// The read annotations of a record: which reads are counted, and the sums their alleles go to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Annotated {
     /// The 0-based, half-open span a read must overlap to be counted: the record's REF with the
     /// settings' flank on each side, clipped to the physical contig.
     span: (i64, i64),
-    /// The candidate alleles a counted read's allele is read from, or `None` if the record's
-    /// alleles are not read (its equivalence window is too long; see
-    /// [`crate::haplotype_alleles::MAX_WINDOW`]). The sums are of the reference and of the
-    /// alternate alleles the genotype calls (see [`counts_allele`]: ReblockGVCF keeps `AS_RAW_MQ`
-    /// for these alleles only); a read of an uncalled alternate is in neither sum.
-    alleles: Option<HaplotypeAlleles>,
+    /// The alternate alleles the genotype calls. The sums are of the reference and of the
+    /// alternate alleles counted by these (see [`counts_allele`]: ReblockGVCF keeps `AS_RAW_MQ`
+    /// for these alleles only); a read of an uncounted alternate is in neither sum.
+    called: CalledAlts,
 }
 
 impl Annotated {
     /// The read annotations of a record at 1-based `pos` whose genotype calls `called`.
-    fn of_record<S: AsRef<[u8]>>(
+    fn of_record(
         contig: &[u8],
         pos: u64,
         reference: &[u8],
-        alts: &[S],
         called: CalledAlts,
         options: &PileupOptions,
     ) -> Annotated {
@@ -603,33 +719,80 @@ impl Annotated {
             (start - flank).max(0),
             (start + reference.len() as i64 + flank).min(contig.len() as i64),
         );
-        let alleles = HaplotypeAlleles::of_record(
-            contig,
-            pos,
-            reference,
-            alts,
-            |index| counts_allele(called, index),
-            options.flank,
-        );
-        Annotated { span, alleles }
+        Annotated { span, called }
+    }
+}
+
+/// What one pass over the reads measures (see [`measure_sites`]).
+#[derive(Debug, Clone, Copy)]
+enum Pass<'a> {
+    /// The pileup counts alone.
+    Pileup,
+    /// The read annotations alone, with these settings: no site is built and no read is counted
+    /// at the alleles (as [`measure_annotations`] discards the pileup counts).
+    Annotations(&'a ReadAnnotationOptions),
+    /// The pileup counts and the read annotations, with these settings.
+    Both(&'a ReadAnnotationOptions),
+}
+
+impl<'a> Pass<'a> {
+    /// The read annotations' settings, if the pass measures them.
+    fn annotations(self) -> Option<&'a ReadAnnotationOptions> {
+        match self {
+            Pass::Pileup => None,
+            Pass::Annotations(annotations) | Pass::Both(annotations) => Some(annotations),
+        }
+    }
+
+    /// True if the pass counts the pileup's reads at its sites.
+    fn with_sites(self) -> bool {
+        !matches!(self, Pass::Annotations(_))
     }
 }
 
 impl Target {
-    /// The target of a record at 1-based `pos`: its pileup site and, with the alternate alleles
-    /// its genotype calls (`called`), its read annotations; or `None` if it has neither.
+    /// The target of a record at 1-based `pos` in a `pass`: its pileup site, if the pass counts
+    /// the pileup, and its read annotations, if it measures them (`called` gives the alternate
+    /// alleles the record's genotype calls, and is called only then); or `None` if it has
+    /// neither.
+    ///
+    /// Under `alleles=haplotype`, an indel record whose candidate haplotypes can be built has a
+    /// haplotype site over its anchors (clipped to the contig); one whose cannot (see
+    /// [`HaplotypeAlleles::of_record`]) has its length site (see [`Site::of_record`]), as under
+    /// `alleles=length`. SNP records have their SNP site under either.
+    ///
+    /// In a [`Pass::Annotations`] pass, the target has no site (the pass discards the pileup
+    /// counts, so does not count them).
     fn of_record<S: AsRef<[u8]>>(
         contig: &[u8],
         pos: u64,
         reference: &[u8],
         alts: &[S],
-        called: Option<CalledAlts>,
+        called: impl FnOnce() -> CalledAlts,
         options: &PileupOptions,
+        pass: Pass<'_>,
     ) -> Option<Target> {
-        let site = Site::of_record(contig, pos, reference, alts, options);
-        let annotated = called
-            .map(|called| Annotated::of_record(contig, pos, reference, alts, called, options));
-        (site.is_some() || annotated.is_some()).then_some(Target { site, annotated })
+        let with_sites = pass.with_sites();
+        let called = pass.annotations().map(|_| called());
+        let haplotype_site = with_sites
+            && options.alleles == PileupAlleles::Haplotype
+            && variant_type_of(reference, alts) == Some(VariantType::Indel);
+        // A pileup-only SNP target reads no haplotypes.
+        let alleles = (called.is_some() || haplotype_site)
+            .then(|| HaplotypeAlleles::of_record(contig, pos, reference, alts, options.flank))
+            .flatten();
+        let site = match alleles.as_ref().filter(|_| haplotype_site) {
+            Some(alleles) => {
+                let (first, last) = alleles.anchors();
+                let span = (first.max(0), (last + 1).min(contig.len() as i64));
+                Some(Site { kind: SiteKind::Haplotype, span })
+            }
+            None if with_sites => Site::of_record(contig, pos, reference, alts, options),
+            None => None,
+        };
+        let annotated =
+            called.map(|called| Annotated::of_record(contig, pos, reference, called, options));
+        (site.is_some() || annotated.is_some()).then_some(Target { site, annotated, alleles })
     }
 
     /// The 0-based, half-open span holding every read measured at the target.
@@ -662,10 +825,7 @@ fn measure_targets(
 ) -> Result<Vec<(Accumulator, MapqSums)>> {
     let spans: Vec<(i64, i64)> = targets.iter().map(Target::span).collect();
     let sums = |target: &Target| MapqSums {
-        alleles_read: target
-            .annotated
-            .as_ref()
-            .is_some_and(|annotated| annotated.alleles.is_some()),
+        alleles_read: target.annotated.is_some() && target.alleles.is_some(),
         ..MapqSums::default()
     };
     let mut counting = Counting {
@@ -697,8 +857,8 @@ struct Counting<'a> {
 #[derive(Default)]
 struct AlleleReadCache {
     cigar: Option<rust_htslib::bam::record::CigarStringView>,
-    /// The read's bases with '=' resolved (see [`resolve_reference_bases`]), decoded when the
-    /// read annotations first read its allele.
+    /// The read's bases with '=' resolved (see [`resolve_reference_bases`]), decoded when its
+    /// haplotype allele is first read (by a haplotype site or the read annotations).
     bases: std::cell::OnceCell<Vec<u8>>,
 }
 
@@ -749,24 +909,37 @@ impl SweepSites for Counting<'_> {
             accumulator.n_reads += 1;
             !accumulator.is_full()
         };
-        let alleles = annotated.and_then(|annotated| {
+        let called = annotated.and_then(|annotated| {
             sums.add(mapq);
-            annotated.alleles.as_ref()
+            target.alleles.as_ref().map(|_| annotated.called)
         });
         // Neither the counts nor the sums read this read's allele (e.g. a full site and a MAPQ
         // below the annotations').
-        if record.cigar_len() == 0 || !(counted || alleles.is_some()) {
+        if record.cigar_len() == 0 || !(counted || called.is_some()) {
             return;
         }
-        let cigar = cigar.get_or_insert_with(|| record.cigar());
+        let cigar: &[rust_htslib::bam::record::Cigar] = cigar.get_or_insert_with(|| record.cigar());
+        // The read's haplotype allele, classified at most once for the site and the sums.
+        let read_allele = std::cell::OnceCell::new();
+        let read_allele = || {
+            target.alleles.as_ref().map(|alleles| {
+                read_allele.get_or_init(|| {
+                    let bases =
+                        bases.get_or_init(|| resolve_reference_bases(record, cigar, self.contig));
+                    let quality = self.options.min_base_quality;
+                    alleles.classify(record, bases, cigar, self.contig, quality)
+                })
+            })
+        };
         if let Some(site) = site.filter(|_| counted)
-            && let Some(allele) = allele_of(site, record, cigar, self.options)
+            && let Some(allele) = allele_of(site, record, cigar, self.options, read_allele)
         {
             accumulator.counts[allele][self.options.bin(mapq)] += 1;
         }
-        if let Some(alleles) = alleles {
-            let bases = bases.get_or_init(|| resolve_reference_bases(record, cigar, self.contig));
-            match alleles.sum_of(record, bases, cigar, self.contig, self.options.min_base_quality) {
+        if let Some(called) = called
+            && let Some(allele) = read_allele()
+        {
+            match annotation_sum(allele, |index| counts_allele(called, index)) {
                 Some(Sum::Ref) => sums.add_allele(mapq, false),
                 Some(Sum::Alt) => sums.add_allele(mapq, true),
                 Some(Sum::Neither) | None => {}
@@ -782,19 +955,26 @@ const CRAM_REQUIRED_FIELDS: u32 = 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x200 | 0x400;
 /// The reads measured at one SNP or indel record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeasuredSite {
-    /// The record and its allele read counts (all 0 unless `counted`).
+    /// The record and its allele read counts (all 0 unless `counted`, so all 0 for every site of
+    /// an annotation-only pass, [`measure_annotations`]).
     pub row: PileupRow,
-    /// True if the record's alleles can be read, so the row belongs in a pileup table: false for
-    /// indel records without a pure insertion or deletion allele, which are measured only for
-    /// their read annotations.
+    /// True if the pass counted the pileup at the record's alleles, so the row belongs in a
+    /// pileup table. False for every site of an annotation-only pass ([`measure_annotations`]),
+    /// which counts no pileup; and, in a pass that does count it, for an indel record whose
+    /// alleles the pileup cannot read (indel records without a pure insertion or deletion allele
+    /// under `alleles=length`, and, under `alleles=haplotype`, those whose window is also longer
+    /// than [`crate::haplotype_alleles::MAX_WINDOW`]), which is measured only for its read
+    /// annotations.
     pub counted: bool,
     /// The read annotations, when they are measured.
     pub mapq: Option<MapqSums>,
 }
 
 /// Counts the allele reads of every SNP and indel record (any FILTER) whose POS lies in each
-/// region, in region order, then VCF order. Indel records without a pure insertion or deletion
-/// allele, and records of other types, are skipped.
+/// region, in region order, then VCF order. Records of other types are skipped, as are indel
+/// records without a pure insertion or deletion allele under `alleles=length` (and, under
+/// `alleles=haplotype`, those whose window is also longer than
+/// [`crate::haplotype_alleles::MAX_WINDOW`]).
 ///
 /// Reads are those that are mapped, primary, not duplicates, not supplementary and pass QC, at
 /// any MAPQ. Regions are split into shards measured in parallel on the rayon pool, as `winnowr
@@ -811,7 +991,7 @@ pub fn measure_pileup<S: AsRef<str>>(
     options: &PileupOptions,
 ) -> Result<Vec<PileupRow>> {
     // Without read annotations, every site measured is counted.
-    let sites = measure_sites(inputs, regions, options, None, "counting the pileup")?;
+    let sites = measure_sites(inputs, regions, options, Pass::Pileup, "counting the pileup")?;
     let mut timer = PhaseTimer::start();
     let rows = sites.into_iter().map(|site| site.row).collect();
     timer.lap_in("counting the pileup", "building the rows");
@@ -822,7 +1002,8 @@ pub fn measure_pileup<S: AsRef<str>>(
 /// whose POS lies in each region, in region order, then VCF order. The VCF must have one sample,
 /// whose genotype says which alternate alleles the allele sums are of.
 ///
-/// Every SNP and indel record has a site. The read annotations count the reads
+/// Every SNP and indel record gets a measured site, with its read annotations and no pileup
+/// counts (it is not `counted`, and its row's counts are 0). The read annotations count the reads
 /// [`measure_pileup`] reads (mapped, primary, not duplicates, not supplementary, passing QC) that
 /// have at least the annotations' MAPQ (and an available one, i.e. not 255) and overlap the
 /// record's REF with the annotations' flank on each side.
@@ -835,17 +1016,23 @@ pub fn measure_annotations<S: AsRef<str>>(
     regions: &[S],
     annotations: &ReadAnnotationOptions,
 ) -> Result<Vec<MeasuredSite>> {
-    let options = PileupOptions::reading_alleles_as(annotations);
-    measure_sites(inputs, regions, &options, Some(annotations), "measuring the read annotations")
+    let options = PileupOptions::sharing_reads_with(annotations);
+    measure_sites(
+        inputs,
+        regions,
+        &options,
+        Pass::Annotations(annotations),
+        "measuring the read annotations",
+    )
 }
 
 /// Measures the read annotations of every SNP and indel record in the regions (see
 /// [`measure_annotations`]) and, with `pileup`, the pileup evidence of those settings (the rows
 /// [`measure_pileup`] returns).
 ///
-/// Both come from one pass over the reads when the pileup reads alleles as the annotations do
-/// (see [`PileupOptions::reads_alleles_as`]): the rows are then those of the counted sites.
-/// Otherwise the reads are read once for each.
+/// Both come from one pass over the reads when the pileup shares the annotations' base quality
+/// and flank (see [`PileupOptions::shares_reads_with`]): the rows are then those of the counted
+/// sites. Otherwise the reads are read once for each.
 ///
 /// # Errors
 ///
@@ -859,9 +1046,9 @@ pub fn measure_annotations_and_pileup<S: AsRef<str>>(
     let Some(options) = pileup else {
         return Ok((measure_annotations(inputs, regions, annotations)?, None));
     };
-    if options.reads_alleles_as(annotations) {
+    if options.shares_reads_with(annotations) {
         let what = "measuring the read annotations and the pileup";
-        let sites = measure_sites(inputs, regions, &options, Some(annotations), what)?;
+        let sites = measure_sites(inputs, regions, &options, Pass::Both(annotations), what)?;
         // These cloned rows are retained too; filtering otherwise loses the exact size hint.
         let mut rows = Vec::with_capacity(sites.iter().filter(|site| site.counted).count());
         rows.extend(sites.iter().filter(|site| site.counted).map(|site| site.row.clone()));
@@ -878,29 +1065,34 @@ pub fn measure_annotations_and_pileup<S: AsRef<str>>(
 }
 
 /// Measures the reads at every SNP and indel record (any FILTER) whose POS lies in each region,
-/// in region order, then VCF order: the allele read counts [`measure_pileup`] returns and, with
-/// `annotations`, the read annotations, from one pass over the reads.
+/// in region order, then VCF order, from one pass over the reads: as the `pass` says, the allele
+/// read counts [`measure_pileup`] returns, the read annotations, or both.
 ///
-/// Without `annotations`, the sites are those of [`measure_pileup`]. With them, every SNP and
-/// indel record has a site: an indel record without a pure insertion or deletion allele has only
-/// its read annotations (its row's counts are 0 and it is not `counted`). The rows of the counted
-/// sites are the same either way.
+/// In a [`Pass::Pileup`] pass, the sites are those of [`measure_pileup`]. In a [`Pass::Both`]
+/// pass, every SNP and indel record has a measured site: one whose alleles the pileup cannot
+/// read (see [`MeasuredSite::counted`]) has only its read annotations (its row's counts are 0
+/// and it is not `counted`), and the rows of the counted sites are those of a [`Pass::Pileup`]
+/// pass. In a [`Pass::Annotations`] pass, every SNP and indel record has a measured site too,
+/// but no pileup site is built and no read is counted at the alleles: every site is measured
+/// only for its read annotations (it is not `counted`, and its row's counts are 0).
 ///
-/// `annotations` must read alleles as `options` do (the callers in this module see to it): the
-/// reads' alleles are read with `options`.
+/// The read annotations must share the reads with `options` (see
+/// [`PileupOptions::shares_reads_with`]; the callers in this module see to it): the reads'
+/// alleles are read with `options`.
 ///
 /// The pass is timed at debug level as `what` (what the caller measures with it).
 fn measure_sites<S: AsRef<str>>(
     inputs: &ReadInputs<'_>,
     regions: &[S],
     options: &PileupOptions,
-    annotations: Option<&ReadAnnotationOptions>,
+    pass: Pass<'_>,
     what: &str,
 ) -> Result<Vec<MeasuredSite>> {
     use rust_htslib::bcf::Read as _;
+    let annotations = pass.annotations();
     debug_assert!(
-        annotations.is_none_or(|annotations| options.reads_alleles_as(annotations)),
-        "the alignment settings {annotations:?} do not read alleles as {options} does"
+        annotations.is_none_or(|annotations| options.shares_reads_with(annotations)),
+        "the alignment settings {annotations:?} do not share the reads with {options}"
     );
     let mut timer = PhaseTimer::start();
     let per_shard = run_shards(inputs, regions, CRAM_REQUIRED_FIELDS, |shard| {
@@ -925,15 +1117,15 @@ fn measure_sites<S: AsRef<str>>(
             }
             shard.check_record_end(pos, reference, inputs.reference)?;
             // A single alternate allele is counted whatever the genotype.
-            let called = annotations.map(|_| {
+            let called = || {
                 called_alts(if alts.len() > 1 {
                     fields.genotype(&record)
                 } else {
                     Genotype::MISSING
                 })
-            });
+            };
             let Some(target) =
-                Target::of_record(shard.contig, pos, reference, alts, called, options)
+                Target::of_record(shard.contig, pos, reference, alts, called, options, pass)
             else {
                 continue;
             };
@@ -1070,8 +1262,10 @@ mod tests {
         sites: &[Site],
         options: &PileupOptions,
     ) -> Result<Vec<Accumulator>> {
-        let targets: Vec<Target> =
-            sites.iter().map(|site| Target { site: Some(site.clone()), annotated: None }).collect();
+        let targets: Vec<Target> = sites
+            .iter()
+            .map(|site| Target { site: Some(site.clone()), annotated: None, alleles: None })
+            .collect();
         let measured = measure_targets(reads, tid, &targets, options, None, &[], CLUSTER_GAP)?;
         Ok(measured.into_iter().map(|(accumulator, _)| accumulator).collect())
     }
@@ -1083,7 +1277,10 @@ mod tests {
         assert_eq!("default".parse::<PileupOptions>().unwrap(), default);
         assert_eq!("".parse::<PileupOptions>().unwrap(), default);
         let other: PileupOptions = "mapq30,bq0,flank2".parse().unwrap();
-        assert_eq!(other, PileupOptions { high_mapq: 30, min_base_quality: 0, flank: 2 });
+        assert_eq!(
+            other,
+            PileupOptions { high_mapq: 30, min_base_quality: 0, flank: 2, ..default }
+        );
         assert_eq!(other.to_string().parse::<PileupOptions>().unwrap(), other);
         assert_eq!(serde_json::to_string(&other).unwrap(), "\"mapq30,bq0,flank2\"");
         assert_eq!(serde_json::from_str::<PileupOptions>("\"mapq30,bq0,flank2\"").unwrap(), other);
@@ -1220,6 +1417,76 @@ mod tests {
         let Some(fifo) = std::env::var_os("WINNOWR_PILEUP_FIFO") else { return };
         assert_eq!(crate::evidence::read_alignment(&[Path::new(&fifo)]).unwrap(), None);
         crate::testing::child_body_ran();
+    }
+
+    /// Settings without `alleles=` (as older builds wrote them) mean the length reader, not
+    /// whatever the default reader is.
+    #[test]
+    fn settings_without_alleles_mean_the_length_reader() {
+        for text in ["mapq20,bq10,flank5", "default", "", "mapq30,flank2"] {
+            let options: PileupOptions = text.parse().unwrap();
+            assert_eq!(options.alleles, PileupAlleles::Length, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn pileup_alleles_setting_round_trips() {
+        let default = PileupOptions::default();
+        assert_eq!(default.alleles, PileupAlleles::Length);
+        let length: PileupOptions = "mapq20,bq10,flank5".parse().unwrap();
+        assert_eq!(length, default);
+        assert_eq!(length.to_string(), "mapq20,bq10,flank5");
+        let explicit: PileupOptions = "alleles=length".parse().unwrap();
+        assert_eq!(explicit, default);
+        assert_eq!(explicit.to_string(), "mapq20,bq10,flank5");
+        let haplotype: PileupOptions = "alleles=haplotype".parse().unwrap();
+        assert_eq!(haplotype, PileupOptions { alleles: PileupAlleles::Haplotype, ..default });
+        assert_eq!(haplotype.to_string(), "mapq20,bq10,flank5,alleles=haplotype");
+        let other: PileupOptions = "flank2,alleles=haplotype,mapq30".parse().unwrap();
+        assert_eq!(other.to_string(), "mapq30,bq10,flank2,alleles=haplotype");
+        for options in [default, haplotype, other] {
+            let json = serde_json::to_string(&options).unwrap();
+            assert_eq!(serde_json::from_str::<PileupOptions>(&json).unwrap(), options);
+        }
+        assert_eq!(
+            serde_json::to_string(&haplotype).unwrap(),
+            "\"mapq20,bq10,flank5,alleles=haplotype\""
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::unknown_reader(
+        "alleles=foo",
+        "bad allele reader in alleles=foo: expected length or haplotype"
+    )]
+    #[case::capitalised(
+        "alleles=Haplotype",
+        "bad allele reader in alleles=Haplotype: expected length or haplotype"
+    )]
+    #[case::upper_case(
+        "alleles=HAPLOTYPE",
+        "bad allele reader in alleles=HAPLOTYPE: expected length or haplotype"
+    )]
+    #[case::no_reader("alleles=", "bad allele reader in alleles=: expected length or haplotype")]
+    #[case::twice(
+        "alleles=haplotype,alleles=length",
+        "the pileup setting alleles=length|haplotype is given twice ('alleles=haplotype' and \
+         'alleles=length')"
+    )]
+    fn pileup_alleles_setting_errors(#[case] text: &str, #[case] expected: &str) {
+        assert_eq!(text.parse::<PileupOptions>().unwrap_err().to_string(), expected);
+    }
+
+    #[test]
+    fn pileup_tables_of_another_allele_reader_are_refused() {
+        let model = Path::new("m.winnowr.json");
+        let length = PileupOptions::default();
+        let haplotype: PileupOptions = "alleles=haplotype".parse().unwrap();
+        for (table, expected) in [(haplotype, length), (length, haplotype)] {
+            let message = check_options(table, "pileup tables", expected, model).unwrap_err();
+            let message = message.to_string();
+            assert!(message.contains(&format!("--settings {expected}`")), "{message}");
+        }
     }
 
     #[test]
@@ -1472,6 +1739,12 @@ mod tests {
             assert_eq!(span, (75, 95));
         }
         assert!(Site::of_record(contig, 80, b"CA", &["GT"], &options).is_none());
+        // An indel record without a pure indel allele has a haplotype site under
+        // `alleles=haplotype` alone; an MNP has none under either.
+        assert!(pileup_target(contig, 80, b"CA", &["GTT"], &options).is_none());
+        let target = pileup_target(contig, 80, b"CA", &["GTT"], &haplotype()).unwrap();
+        assert_eq!(target.site.map(|site| site.kind), Some(SiteKind::Haplotype));
+        assert!(pileup_target(contig, 80, b"CA", &["GT"], &haplotype()).is_none());
         assert!(Site::of_record(contig, 80, b"C", &["<NON_REF>"], &options).is_none());
     }
 
@@ -1577,6 +1850,44 @@ mod tests {
             .collect()
     }
 
+    /// Measures the reads at the records as `winnowr score` does when it writes the pileup too:
+    /// the read annotations (`annotations`) and the allele counts of the pileup that shares their
+    /// reads (see [`measure_sites`]), under `alleles=length`. [`measure_annotations`] builds no
+    /// sites, so its sites have no counts; each site's sums are checked to be those of
+    /// [`measure_annotations`].
+    fn shared_sites(
+        inputs: &ReadInputs<'_>,
+        regions: &[&str],
+        annotations: &ReadAnnotationOptions,
+    ) -> Result<Vec<MeasuredSite>> {
+        shared_sites_with(inputs, regions, annotations, PileupAlleles::Length)
+    }
+
+    /// [`shared_sites`], with the pileup reading indel alleles with `alleles`.
+    fn shared_sites_with(
+        inputs: &ReadInputs<'_>,
+        regions: &[&str],
+        annotations: &ReadAnnotationOptions,
+        alleles: PileupAlleles,
+    ) -> Result<Vec<MeasuredSite>> {
+        Ok(alone_and_shared(inputs, regions, annotations, alleles)?.1)
+    }
+
+    /// The sites of the annotations' own pass ([`measure_annotations`]) and of
+    /// [`shared_sites_with`], whose sums are checked to be the same.
+    fn alone_and_shared(
+        inputs: &ReadInputs<'_>,
+        regions: &[&str],
+        annotations: &ReadAnnotationOptions,
+        alleles: PileupAlleles,
+    ) -> Result<(Vec<MeasuredSite>, Vec<MeasuredSite>)> {
+        let options = PileupOptions { alleles, ..PileupOptions::sharing_reads_with(annotations) };
+        let shared = measure_sites(inputs, regions, &options, Pass::Both(annotations), "test")?;
+        let alone = measure_annotations(inputs, regions, annotations)?;
+        assert_eq!(sums_of(&alone), sums_of(&shared), "the annotations' own pass");
+        Ok((alone, shared))
+    }
+
     /// The position and sums of each site.
     fn sums_of(sites: &[MeasuredSite]) -> Vec<(u64, Option<MapqSums>)> {
         sites.iter().map(|site| (site.row.pos, site.mapq)).collect()
@@ -1615,10 +1926,154 @@ mod tests {
             ..read(name, *pos, cigar, *mapq)
         }));
         let fixture = fixture(dir.path(), &RECORDS, &reads);
-        let sites = measure_sites(&fixture.inputs(), &["chr1"], options, Some(annotations), "test")
-            .unwrap();
+        let sites =
+            measure_sites(&fixture.inputs(), &["chr1"], options, Pass::Both(annotations), "test")
+                .unwrap();
         let rows = measure_pileup(&fixture.inputs(), &["chr1"], options).unwrap();
         (sites, rows)
+    }
+
+    /// The annotations' pass discards the pileup counts, so it builds no sites and counts no
+    /// reads at them, and measures the same read annotations as the pass that counts both.
+    #[rstest::rstest]
+    fn annotation_only_pass_measures_no_pileup_counts(
+        #[values(PileupAlleles::Length, PileupAlleles::Haplotype)] alleles: PileupAlleles,
+    ) {
+        let annotations = ReadAnnotationOptions::default();
+        let pileup = PileupOptions { alleles, ..PileupOptions::sharing_reads_with(&annotations) };
+        let dir = TempDir::new().unwrap();
+        let bases = bases_of(&SNP_READS);
+        let reads = snp_reads(&SNP_READS, &bases);
+        let fixture = fixture(dir.path(), &RECORDS, &reads);
+        let inputs = fixture.inputs();
+        let alone = measure_annotations(&inputs, &["chr1"], &annotations).unwrap();
+        let (shared, _) =
+            measure_annotations_and_pileup(&inputs, &["chr1"], &annotations, Some(pileup)).unwrap();
+        assert_eq!(alone.len(), RECORDS.len());
+        assert!(shared.iter().any(|site| site.counted && site.row.n_reads > 0));
+        for (site, counted) in alone.iter().zip(&shared) {
+            assert!(!site.counted, "{site:?}");
+            assert_eq!((site.row.n_reads, site.row.counts), (0, [[0; 3]; 3]), "{site:?}");
+            assert_eq!(site.mapq, counted.mapq, "{site:?}");
+            assert_eq!(site.row.pos, counted.row.pos);
+        }
+    }
+
+    /// The sites of the annotations' own pass and of the pass that counts the pileup too (reading
+    /// indel alleles with `alleles`), for one record measured with `reads`.
+    fn both_passes(
+        record: &str,
+        reads: &[TestRead<'_>],
+        alleles: PileupAlleles,
+    ) -> (MeasuredSite, MeasuredSite) {
+        let annotations = ReadAnnotationOptions::default();
+        let dir = TempDir::new().unwrap();
+        let contig = reference();
+        let fixture = fixture_on(dir.path(), &contig, &[record], reads);
+        let (alone, shared) =
+            alone_and_shared(&fixture.inputs(), &["chr1"], &annotations, alleles).unwrap();
+        let ([alone], [shared]) = (alone.as_slice(), shared.as_slice()) else { panic!() };
+        (alone.clone(), shared.clone())
+    }
+
+    /// Under a cap below 600, the annotations' own pass reads only as many reads as the cap (it
+    /// has no pileup to fill), where the pass that counts the pileup too reads until the pileup is
+    /// full: the sums are the same, and only the shared pass has counts.
+    #[test]
+    fn annotation_only_pass_stops_at_the_cap_with_the_same_sums() {
+        let cap = 50;
+        let annotations: ReadAnnotationOptions = format!("maxreads{cap}").parse().unwrap();
+        let dir = TempDir::new().unwrap();
+        let bases = snp_bases('G');
+        let names: Vec<String> = (0..700).map(|i| format!("r{i}")).collect();
+        let reads: Vec<TestRead<'_>> = names
+            .iter()
+            .map(|name| TestRead { bases: Some(&bases), ..read(name, 90, "70M", 60) })
+            .collect();
+        let fixture = fixture(dir.path(), &RECORDS[2..], &reads);
+        let alone = measure_annotations(&fixture.inputs(), &["chr1"], &annotations).unwrap();
+        let shared = shared_sites(&fixture.inputs(), &["chr1"], &annotations).unwrap();
+        let ([alone], [shared]) = (alone.as_slice(), shared.as_slice()) else { panic!() };
+        let sums = MapqSums {
+            n_reads: cap,
+            sum_sq: cap * 3600,
+            ref_sum_sq: cap * 3600,
+            alt_sum_sq: 0,
+            alleles_read: true,
+        };
+        assert_eq!((alone.mapq, shared.mapq), (Some(sums), Some(sums)));
+        // The shared pass went on to fill the pileup (601 reads); the annotations' did not count
+        // any, having stopped once its sums were full.
+        assert_eq!(shared.row.n_reads, 601);
+        assert_eq!((alone.counted, alone.row.n_reads), (false, 0));
+    }
+
+    /// Ties are dropped from the sums alike in both passes, whichever alleles tie and whichever
+    /// way the shared pass's pileup reads indels: a read tied between two called ALTs (in
+    /// `A>AT,AG` called `1/2`, a read inserting one low-quality base matches both exactly) and a
+    /// read tied between REF and an ALT (in `A>T,AT` called `0/2`, a read inserting an A is one
+    /// edit from REF and from `AT`) are in neither sum.
+    ///
+    /// The pileup counts the ALT/ALT tie as ALT under either reader. Of the REF/ALT case's reads
+    /// (the tied read, and a read of the reference), `alleles=length` counts the tied read's
+    /// inserted A as the ALT, and `alleles=haplotype` leaves it uncounted; the reference's read
+    /// is REF under both.
+    #[rstest::rstest]
+    #[case::alt_and_alt(
+        "A>AT,AG",
+        "1/2",
+        true,
+        (1, 0, 0),
+        high([0, 1, 0]),
+        high([0, 1, 0])
+    )]
+    #[case::ref_and_alt(
+        "A>T,AT",
+        "0/2",
+        false,
+        (2, 900, 0),
+        high([1, 1, 0]),
+        high([1, 0, 0])
+    )]
+    fn a_tied_read_is_the_same_in_both_passes(
+        #[case] alleles: &str,
+        #[case] genotype: &str,
+        #[case] low_quality: bool,
+        #[case] expected: (u64, u64, u64),
+        #[case] length_counts: AlleleCounts,
+        #[case] haplotype_counts: AlleleCounts,
+        #[values(PileupAlleles::Length, PileupAlleles::Haplotype)] reader: PileupAlleles,
+    ) {
+        let r = reference();
+        let (reference_allele, alts) = alleles.split_once('>').unwrap();
+        let record =
+            format!("chr1\t90\t.\t{reference_allele}\t{alts}\t50\tPASS\t.\tGT\t{genotype}");
+        let (bases, cigar) = if low_quality {
+            (format!("{}C{}", &r[50..90], &r[90..120]), "40M1I30M")
+        } else {
+            (format!("{}A{}", &r[50..90], &r[90..119]), "40M1I29M")
+        };
+        let mut quals = vec![30; bases.len()];
+        if low_quality {
+            quals[40] = 5;
+        }
+        let tied =
+            TestRead { quals: Some(&quals), bases: Some(&bases), ..read("tied", 50, cigar, 30) };
+        let mut reads = vec![tied];
+        if !low_quality {
+            reads.push(TestRead { bases: Some(&r[50..120]), ..read("ref", 50, "70M", 30) });
+        }
+        // `both_passes` checks that the two passes' sums are the same.
+        let (alone, shared) = both_passes(&record, &reads, reader);
+        let sums = alone.mapq.unwrap();
+        assert!(sums.alleles_read);
+        assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), expected);
+        let counts = match reader {
+            PileupAlleles::Length => length_counts,
+            PileupAlleles::Haplotype => haplotype_counts,
+        };
+        assert!(shared.counted);
+        assert_eq!((shared.row.n_reads, shared.row.counts), (reads.len() as u64, counts));
     }
 
     #[test]
@@ -1687,37 +2142,52 @@ mod tests {
     #[case::other_bins_and_mapq("mapq30", "mapq1")]
     #[case::narrow_flank("flank2", "flank2")]
     #[case::wide_flank_and_any_base("bq0,flank40", "mapq10,bq0,flank40")]
+    #[case::haplotype("alleles=haplotype", "default")]
+    #[case::haplotype_wide_flank("bq0,flank40,alleles=haplotype", "mapq10,bq0,flank40")]
     fn read_annotations_leave_the_pileup_rows_as_they_are(
         #[case] options: PileupOptions,
         #[case] annotations: ReadAnnotationOptions,
     ) {
         let (sites, rows) = measure_annotated(&options, &annotations);
-        assert_eq!(rows.iter().map(|row| row.pos).collect::<Vec<_>>(), [80, 123]);
+        // The record without a pure indel allele has a row only under `alleles=haplotype`.
+        let positions: &[u64] = match options.alleles {
+            PileupAlleles::Length => &[80, 123],
+            PileupAlleles::Haplotype => &[80, 100, 123],
+        };
+        assert_eq!(rows.iter().map(|row| row.pos).collect::<Vec<_>>(), positions);
         assert_eq!(counted_rows(&sites), rows);
         assert_eq!(sites.len(), 3);
         assert!(sites.iter().all(|site| site.mapq.is_some()));
     }
 
-    #[test]
-    fn sites_without_read_annotations_are_the_pileup_rows() {
+    #[rstest::rstest]
+    #[case::length(PileupAlleles::Length, &[80, 123])]
+    #[case::haplotype(PileupAlleles::Haplotype, &[80, 100, 123])]
+    fn sites_without_read_annotations_are_the_pileup_rows(
+        #[case] alleles: PileupAlleles,
+        #[case] positions: &[u64],
+    ) {
         let dir = TempDir::new().unwrap();
         let fixture = fixture(dir.path(), &RECORDS, &[read("r", 90, "70M", 60)]);
-        let options = PileupOptions::default();
-        let sites = measure_sites(&fixture.inputs(), &["chr1"], &options, None, "test").unwrap();
+        let options = PileupOptions { alleles, ..PileupOptions::default() };
+        let sites =
+            measure_sites(&fixture.inputs(), &["chr1"], &options, Pass::Pileup, "test").unwrap();
         let summary: Vec<(u64, bool, Option<MapqSums>)> =
             sites.iter().map(|site| (site.row.pos, site.counted, site.mapq)).collect();
-        assert_eq!(summary, [(80, true, None), (123, true, None)]);
+        let expected: Vec<(u64, bool, Option<MapqSums>)> =
+            positions.iter().map(|&pos| (pos, true, None)).collect();
+        assert_eq!(summary, expected);
     }
 
     #[test]
     fn pileup_settings_say_whether_they_read_alleles_as_annotations_do() {
         let annotations: ReadAnnotationOptions = "mapq1,bq7,flank3".parse().unwrap();
-        let pileup = PileupOptions::reading_alleles_as(&annotations);
+        let pileup = PileupOptions::sharing_reads_with(&annotations);
         assert_eq!(pileup, "mapq20,bq7,flank3".parse().unwrap());
-        assert!(pileup.reads_alleles_as(&annotations));
+        assert!(pileup.shares_reads_with(&annotations));
         // The MAPQs do not matter (they mean different things); the base quality and flank do.
         let reads_alike = |settings: &str| {
-            settings.parse::<PileupOptions>().unwrap().reads_alleles_as(&annotations)
+            settings.parse::<PileupOptions>().unwrap().shares_reads_with(&annotations)
         };
         assert!(reads_alike("mapq30,bq7,flank3"));
         assert!(!reads_alike("bq10,flank3"));
@@ -1750,7 +2220,7 @@ mod tests {
         let record = format!("chr1\t123\t.\tG\tT,C\t50\tPASS\t.\tGT\t{genotype}");
         let fixture = fixture(dir.path(), &[&record], &snp_reads(&reads, &bases));
         let annotations = ReadAnnotationOptions::default();
-        let sites = measure_annotations(&fixture.inputs(), &["chr1"], &annotations).unwrap();
+        let sites = shared_sites(&fixture.inputs(), &["chr1"], &annotations).unwrap();
         let [site] = sites.as_slice() else { panic!("{sites:?}") };
         // The pileup counts both alternate alleles, whatever the genotype.
         assert_eq!(site.row.counts, [[0, 0, 1], [0, 0, 2], [0, 0, 1]]);
@@ -1798,7 +2268,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let fixture = fixture_on(dir.path(), reference, &[record], reads);
         let annotations = ReadAnnotationOptions::default();
-        let sites = measure_annotations(&fixture.inputs(), &["chr1"], &annotations).unwrap();
+        let sites = shared_sites(&fixture.inputs(), &["chr1"], &annotations).unwrap();
         let [site] = sites.as_slice() else { panic!("{sites:?}") };
         (site.mapq.unwrap(), site.row.counts)
     }
@@ -2048,16 +2518,18 @@ mod tests {
 
     /// A read without bases (SEQ `*`) is counted by its length in the pileup, and is in neither
     /// sum, whether of the reference's length or the called allele's; at a SNP it has no allele.
+    /// Under `alleles=haplotype`, the pileup counts it among the reads but at no allele.
     #[test]
     fn a_read_without_bases_is_in_neither_sum() {
         let record = "chr1\t80\t.\tCA\tC\t50\tPASS\t.\tGT\t0/1";
-        let (sums, counts) = sums_at(
-            record,
-            &[("ref_length", 50, "70M", "*", 30), ("deletion", 50, "30M1D39M", "*", 30)],
-        );
+        let without_bases =
+            [("ref_length", 50, "70M", "*", 30), ("deletion", 50, "30M1D39M", "*", 30)];
+        let (sums, counts) = sums_at(record, &without_bases);
         assert_eq!((sums.n_reads, sums.sum_sq, sums.ref_sum_sq, sums.alt_sum_sq), (2, 1800, 0, 0));
         assert!(sums.alleles_read);
         assert_eq!(counts, [[0, 0, 1], [0, 0, 1], [0; 3]]);
+        let reads = test_reads(&without_bases);
+        assert_eq!(counts_with(&reference(), record, &reads, &haplotype()), (2, [[0; 3]; 3]));
         let snp = "chr1\t123\t.\tG\tT\t50\tPASS\t.\tGT\t0/1";
         let (sums, counts) = sums_at(snp, &[("snp", 90, "70M", "*", 30)]);
         assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (1, 0, 0));
@@ -2161,7 +2633,7 @@ mod tests {
                 &[TestRead { bases: Some(bases), ..read("read", 50, cigar, 30) }],
             );
             let annotations = ReadAnnotationOptions::default();
-            let sites = measure_annotations(&fixture.inputs(), &["chr1"], &annotations).unwrap();
+            let sites = shared_sites(&fixture.inputs(), &["chr1"], &annotations).unwrap();
             let sums = sites[0].mapq.unwrap();
             assert_eq!(
                 (sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq),
@@ -2180,7 +2652,7 @@ mod tests {
             let pileup = measure_pileup(
                 &fixture.inputs(),
                 &["chr1"],
-                &PileupOptions::reading_alleles_as(&annotations),
+                &PileupOptions::sharing_reads_with(&annotations),
             )
             .unwrap();
             assert_eq!(sites[0].row, pileup[0]);
@@ -2250,7 +2722,7 @@ mod tests {
             ],
         );
         let options: ReadAnnotationOptions = format!("flank{flank}").parse().unwrap();
-        let sites = measure_annotations(&fixture.inputs(), &["chr1"], &options).unwrap();
+        let sites = shared_sites(&fixture.inputs(), &["chr1"], &options).unwrap();
         assert_eq!(sites.len(), 1);
         let sums = sites[0].mapq.unwrap();
         assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (2, 0, alt_sum));
@@ -2261,7 +2733,7 @@ mod tests {
         let pileup = measure_pileup(
             &fixture.inputs(),
             &["chr1"],
-            &PileupOptions::reading_alleles_as(&options),
+            &PileupOptions::sharing_reads_with(&options),
         )
         .unwrap();
         assert_eq!(pileup.len(), 1);
@@ -2280,7 +2752,7 @@ mod tests {
             &[TestRead { bases: Some(&bases), ..read("called", 50, "11M1I59M", 40) }],
         );
         let options: ReadAnnotationOptions = "flank1".parse().unwrap();
-        let sites = measure_annotations(&fixture.inputs(), &["chr1"], &options).unwrap();
+        let sites = shared_sites(&fixture.inputs(), &["chr1"], &options).unwrap();
         let sums = sites[0].mapq.unwrap();
         assert_eq!(
             (sums.n_reads, sums.sum_sq, sums.ref_sum_sq, sums.alt_sum_sq),
@@ -2290,7 +2762,7 @@ mod tests {
         let pileup = measure_pileup(
             &fixture.inputs(),
             &["chr1"],
-            &PileupOptions::reading_alleles_as(&options),
+            &PileupOptions::sharing_reads_with(&options),
         )
         .unwrap();
         assert_eq!(sites[0].row, pileup[0]);
@@ -2321,14 +2793,14 @@ mod tests {
         let record = format!("chr1\t{pos}\t.\t{base}\tA\t50\tPASS\t.\tGT\t0/1");
         let fixture = fixture(dir.path(), &[&record], &[read("read", start, cigar, 60)]);
         let options = ReadAnnotationOptions::default();
-        let sites = measure_annotations(&fixture.inputs(), &["chr1"], &options).unwrap();
+        let sites = shared_sites(&fixture.inputs(), &["chr1"], &options).unwrap();
         assert_eq!(sites.len(), 1);
         let sums = sites[0].mapq.unwrap();
         assert_eq!((sums.n_reads, sums.sum_sq), (expected, 3600 * expected));
         let pileup = measure_pileup(
             &fixture.inputs(),
             &["chr1"],
-            &PileupOptions::reading_alleles_as(&options),
+            &PileupOptions::sharing_reads_with(&options),
         )
         .unwrap();
         assert_eq!(pileup.len(), 1);
@@ -2367,11 +2839,11 @@ mod tests {
             ],
         );
         let options = ReadAnnotationOptions::default();
-        let sites = measure_annotations(&fixture.inputs(), &["chr1"], &options).unwrap();
+        let sites = shared_sites(&fixture.inputs(), &["chr1"], &options).unwrap();
         let pileup = measure_pileup(
             &fixture.inputs(),
             &["chr1"],
-            &PileupOptions::reading_alleles_as(&options),
+            &PileupOptions::sharing_reads_with(&options),
         )
         .unwrap();
         assert_eq!(sites.len(), 3);
@@ -2396,13 +2868,13 @@ mod tests {
             &[read("aligned", 50, "70M", 30), read("no_cigar", 70, "", 60)],
         );
         let options = ReadAnnotationOptions::default();
-        let sites = measure_annotations(&fixture.inputs(), &["chr1"], &options).unwrap();
+        let sites = shared_sites(&fixture.inputs(), &["chr1"], &options).unwrap();
         let sums = sites[0].mapq.unwrap();
         assert_eq!((sums.n_reads, sums.sum_sq), (1, 900));
         let pileup = measure_pileup(
             &fixture.inputs(),
             &["chr1"],
-            &PileupOptions::reading_alleles_as(&options),
+            &PileupOptions::sharing_reads_with(&options),
         )
         .unwrap();
         assert_eq!(sites[0].row, pileup[0]);
@@ -2428,13 +2900,13 @@ mod tests {
             &[read("read", 0, cigar, 60)],
         );
         let options = ReadAnnotationOptions::default();
-        let sites = measure_annotations(&fixture.inputs(), &["chr1"], &options).unwrap();
+        let sites = shared_sites(&fixture.inputs(), &["chr1"], &options).unwrap();
         let sums = sites[0].mapq.unwrap();
         assert_eq!((sums.n_reads, sums.sum_sq), (expected, 3600 * expected));
         let pileup = measure_pileup(
             &fixture.inputs(),
             &["chr1"],
-            &PileupOptions::reading_alleles_as(&options),
+            &PileupOptions::sharing_reads_with(&options),
         )
         .unwrap();
         assert_eq!(sites[0].row, pileup[0]);
@@ -2459,6 +2931,13 @@ mod tests {
         assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (3, 400, 900));
         assert!(sums.alleles_read);
         assert_eq!(counts, [[0; 3]; 3]);
+        // Under `alleles=haplotype`, the pileup counts it: `GA` and `GTT` are both ALT.
+        let reads = test_reads(&[
+            ("ref", 50, "70M", &same, 20),
+            ("ga", 50, "70M", &ga, 30),
+            ("gtt", 50, "31M1I39M", &gtt, 40),
+        ]);
+        assert_eq!(counts_with(&reference(), record, &reads, &haplotype()), (3, high([1, 2, 0])));
     }
 
     /// The window takes in every ALT's run: in `CAAAAGT>CAAAGT,CAAAA` (an A deleted from an A4
@@ -2633,7 +3112,7 @@ mod tests {
         let record = "chr1\t80\t.\tCA\tC\t50\tPASS\t.\tGT\t0/1";
         let fixture = fixture_on(dir.path(), &r, &[record], &reads);
         let annotations: ReadAnnotationOptions = "flank1".parse().unwrap();
-        let sites = measure_annotations(&fixture.inputs(), &["chr1"], &annotations).unwrap();
+        let sites = shared_sites(&fixture.inputs(), &["chr1"], &annotations).unwrap();
         let [site] = sites.as_slice() else { panic!("{sites:?}") };
         let sums = site.mapq.unwrap();
         assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (1, 900, 0));
@@ -2677,7 +3156,7 @@ mod tests {
                 &[TestRead { bases: Some(&bases), ..read("read", 50, cigar, 30) }],
             );
             let options: ReadAnnotationOptions = format!("flank{}", context.1).parse().unwrap();
-            let sites = measure_annotations(&fixture.inputs(), &["chr1"], &options).unwrap();
+            let sites = shared_sites(&fixture.inputs(), &["chr1"], &options).unwrap();
             assert_eq!(sites.len(), 1);
             let sums = sites[0].mapq.unwrap();
             assert_eq!(
@@ -2688,7 +3167,7 @@ mod tests {
             let rows = measure_pileup(
                 &fixture.inputs(),
                 &["chr1"],
-                &PileupOptions::reading_alleles_as(&options),
+                &PileupOptions::sharing_reads_with(&options),
             )
             .unwrap();
             assert_eq!(rows.len(), 1);
@@ -2731,7 +3210,7 @@ mod tests {
                     TestRead { bases: Some(&gt_bases), ..read("gt", 50, "44M2D24M", 40) },
                 ],
             );
-            let sites = measure_annotations(&fixture.inputs(), &["chr1"], &options).unwrap();
+            let sites = shared_sites(&fixture.inputs(), &["chr1"], &options).unwrap();
             assert_eq!(sites.len(), 1);
             let sums = sites[0].mapq.unwrap();
             assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (2, 0, alt_sum), "{alts}");
@@ -2739,7 +3218,7 @@ mod tests {
             let rows = measure_pileup(
                 &fixture.inputs(),
                 &["chr1"],
-                &PileupOptions::reading_alleles_as(&options),
+                &PileupOptions::sharing_reads_with(&options),
             )
             .unwrap();
             assert_eq!(rows.len(), 1);
@@ -2858,7 +3337,7 @@ mod tests {
         assert_eq!(counts, [[0, 0, 2], [0, 0, 2], [0; 3]]);
     }
 
-    /// One pass measures both when the pileup reads alleles as the annotations do; otherwise the
+    /// One pass measures both when the pileup shares the annotations' reads; otherwise the
     /// pileup rows are measured apart, with their own settings.
     #[rstest::rstest]
     #[case::no_pileup("mapq20,bq10,flank5", None, false)]
@@ -2869,8 +3348,10 @@ mod tests {
         #[case] annotations: ReadAnnotationOptions,
         #[case] pileup: Option<&str>,
         #[case] separate: bool,
+        #[values(PileupAlleles::Length, PileupAlleles::Haplotype)] alleles: PileupAlleles,
     ) {
-        let pileup: Option<PileupOptions> = pileup.map(|settings| settings.parse().unwrap());
+        let pileup: Option<PileupOptions> =
+            pileup.map(|settings| PileupOptions { alleles, ..settings.parse().unwrap() });
         let dir = TempDir::new().unwrap();
         // Reads that the settings count differently: a SNP base of quality 15 (counted from
         // bq10, not from bq20), and a read with 4 bases left of the tract (spanning it with a
@@ -2894,9 +3375,18 @@ mod tests {
                 let rows = rows_of(&options);
                 assert_eq!(tables, PileupTables::new(options, rows.clone()));
                 if separate {
-                    // The rows are not those the annotations' pass counts with its settings.
-                    assert_ne!(rows, counted_rows(&sites));
-                    assert_ne!(rows, rows_of(&PileupOptions::reading_alleles_as(&annotations)));
+                    // The rows are not those a pass counting with the annotations' settings
+                    // gives (the annotations' own pass counts none): compared at the records
+                    // both readers count (`alleles=haplotype` also counts the record at 100,
+                    // which `alleles=length` does not).
+                    let of_both = |rows: Vec<PileupRow>| -> Vec<PileupRow> {
+                        rows.into_iter().filter(|row| row.pos != 100).collect()
+                    };
+                    let annotated = PileupOptions {
+                        alleles,
+                        ..PileupOptions::sharing_reads_with(&annotations)
+                    };
+                    assert_ne!(of_both(rows.clone()), of_both(rows_of(&annotated)));
                 } else {
                     assert_eq!(rows, counted_rows(&sites));
                 }
@@ -2916,16 +3406,19 @@ mod tests {
         reads: &[(char, u8, usize)],
         annotations: &ReadAnnotationOptions,
     ) -> (MeasuredSite, PileupRow) {
-        let (mut sites, mut rows) = measure_deep_records(reads, annotations, &RECORDS[2..]);
+        let (mut sites, mut rows) =
+            measure_deep_records(reads, annotations, &RECORDS[2..], &PileupOptions::default());
         assert_eq!((sites.len(), rows.len()), (1, 1));
         (sites.remove(0), rows.remove(0))
     }
 
-    /// Measures selected fixture records at high depth with an independently measured pileup.
+    /// Measures selected fixture records at high depth with an independently measured pileup of
+    /// `options`.
     fn measure_deep_records(
         reads: &[(char, u8, usize)],
         annotations: &ReadAnnotationOptions,
         records: &[&str],
+        options: &PileupOptions,
     ) -> (Vec<MeasuredSite>, Vec<PileupRow>) {
         let dir = TempDir::new().unwrap();
         let specs: Vec<(String, String, u8)> = reads
@@ -2943,11 +3436,10 @@ mod tests {
             })
             .collect();
         let fixture = fixture(dir.path(), records, &reads);
-        let options = PileupOptions::default();
         let sites =
-            measure_sites(&fixture.inputs(), &["chr1"], &options, Some(annotations), "test")
+            measure_sites(&fixture.inputs(), &["chr1"], options, Pass::Both(annotations), "test")
                 .unwrap();
-        let rows = measure_pileup(&fixture.inputs(), &["chr1"], &options).unwrap();
+        let rows = measure_pileup(&fixture.inputs(), &["chr1"], options).unwrap();
         (sites, rows)
     }
 
@@ -2983,7 +3475,8 @@ mod tests {
         let error = "maxreads1200".parse::<PileupOptions>().unwrap_err().to_string();
         assert_eq!(
             error,
-            "unknown pileup setting 'maxreads1200' (expected mapqN, bqN, flankN or default)"
+            "unknown pileup setting 'maxreads1200' (expected mapqN, bqN, flankN, \
+             alleles=length|haplotype or default)"
         );
     }
 
@@ -2992,17 +3485,31 @@ mod tests {
     #[case::boundary(601)]
     #[case::deep(1200)]
     #[case::above_depth(2000)]
-    fn maxreads_caps_counted_and_annotation_only_records(#[case] cap: u64) {
+    fn maxreads_caps_counted_and_annotation_only_records(
+        #[case] cap: u64,
+        #[values(PileupAlleles::Length, PileupAlleles::Haplotype)] alleles: PileupAlleles,
+    ) {
         let annotations: ReadAnnotationOptions = format!("maxreads{cap}").parse().unwrap();
-        let (sites, rows) = measure_deep_records(&[('G', 60, 1300)], &annotations, &RECORDS[1..]);
+        let options = PileupOptions { alleles, ..PileupOptions::default() };
+        let (sites, rows) =
+            measure_deep_records(&[('G', 60, 1300)], &annotations, &RECORDS[1..], &options);
         let identities: Vec<_> = sites.iter().map(|site| (site.row.pos, site.counted)).collect();
-        assert_eq!(identities, [(100, false), (123, true)]);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].pos, 123);
-        assert_eq!(sites[1].row, rows[0]);
-        assert_eq!(rows[0].n_reads, 601);
-        assert_eq!(rows[0].counts, [[0, 0, 600], [0; 3], [0; 3]]);
-        assert_eq!((sites[0].row.n_reads, sites[0].row.counts), (0, [[0; 3]; 3]));
+        // The record without a pure indel allele is counted only under `alleles=haplotype`, with
+        // the reference reads over it.
+        let haplotype = alleles == PileupAlleles::Haplotype;
+        assert_eq!(identities, [(100, haplotype), (123, true)]);
+        assert_eq!(counted_rows(&sites), rows);
+        assert_eq!(rows.len(), if haplotype { 2 } else { 1 });
+        assert_eq!(sites[1].row, rows[rows.len() - 1]);
+        assert_eq!(sites[1].row.pos, 123);
+        assert_eq!(sites[1].row.n_reads, 601);
+        assert_eq!(sites[1].row.counts, [[0, 0, 600], [0; 3], [0; 3]]);
+        let complex_row = (sites[0].row.n_reads, sites[0].row.counts);
+        if haplotype {
+            assert_eq!(complex_row, (601, [[0, 0, 600], [0; 3], [0; 3]]));
+        } else {
+            assert_eq!(complex_row, (0, [[0; 3]; 3]));
+        }
         let counted = cap.min(1300);
         let complex = sites[0].mapq.unwrap();
         assert_eq!(complex.n_reads, counted);
@@ -3470,5 +3977,455 @@ mod tests {
         let sites = measure_annotations(&fixture.inputs(), &["chr1"], &options).unwrap();
         let sums = sites[0].mapq.unwrap();
         assert_eq!((sums.n_reads, sums.ref_sum_sq, sums.alt_sum_sq), (2, 0, 900 + 1600));
+    }
+
+    /// The target of a record in a pileup-only pass (which reads no genotype).
+    fn pileup_target<S: AsRef<[u8]>>(
+        contig: &[u8],
+        pos: u64,
+        reference: &[u8],
+        alts: &[S],
+        options: &PileupOptions,
+    ) -> Option<Target> {
+        let no_genotype = || unreachable!("a pileup-only pass reads no genotype");
+        Target::of_record(contig, pos, reference, alts, no_genotype, options, Pass::Pileup)
+    }
+
+    /// The default settings, reading indel alleles with the haplotype reader.
+    fn haplotype() -> PileupOptions {
+        PileupOptions { alleles: PileupAlleles::Haplotype, ..PileupOptions::default() }
+    }
+
+    /// Reads as (name, 0-based position, CIGAR, bases, MAPQ), with base quality 30.
+    fn test_reads<'a>(reads: &[(&'a str, i64, &'a str, &'a str, u8)]) -> Vec<TestRead<'a>> {
+        reads
+            .iter()
+            .map(|&(name, pos, cigar, bases, mapq)| TestRead {
+                bases: Some(bases),
+                ..read(name, pos, cigar, mapq)
+            })
+            .collect()
+    }
+
+    /// The pileup row of one record on chr1 of `reference`, measured with `options` from
+    /// `reads`: its read count and allele counts.
+    fn counts_with(
+        reference: &str,
+        record: &str,
+        reads: &[TestRead<'_>],
+        options: &PileupOptions,
+    ) -> (u64, AlleleCounts) {
+        let dir = TempDir::new().unwrap();
+        let fixture = fixture_on(dir.path(), reference, &[record], reads);
+        let rows = measure_pileup(&fixture.inputs(), &["chr1"], options).unwrap();
+        let [row] = rows.as_slice() else { panic!("{rows:?}") };
+        (row.n_reads, row.counts)
+    }
+
+    /// Counts of one read per allele (REF, ALT, OTHER) at MAPQ 60.
+    fn high(alleles: [u64; 3]) -> AlleleCounts {
+        alleles.map(|count| [0, 0, count])
+    }
+
+    /// The pileup reads a classification as its classes: a single candidate or a tie among
+    /// candidates of one class (exact or nearest alike) is that class, a tie between REF and an
+    /// ALT is not counted, nor is a read that matches nothing unless it is aligned at both
+    /// anchors (OTHER), nor one whose allele cannot be read.
+    #[rstest::rstest]
+    #[case::exact_ref(ReadAllele::Exact(smallvec::smallvec![0]), Some(REF))]
+    #[case::exact_alt(ReadAllele::Exact(smallvec::smallvec![2]), Some(ALT))]
+    #[case::exact_alt_tie(ReadAllele::Exact(smallvec::smallvec![1, 2]), Some(ALT))]
+    #[case::exact_ref_alt_tie(ReadAllele::Exact(smallvec::smallvec![0, 1]), None)]
+    #[case::exact_ref_alts_tie(ReadAllele::Exact(smallvec::smallvec![0, 1, 3]), None)]
+    #[case::nearest_ref(ReadAllele::Nearest(smallvec::smallvec![0]), Some(REF))]
+    #[case::nearest_alt(ReadAllele::Nearest(smallvec::smallvec![1]), Some(ALT))]
+    #[case::nearest_alt_tie(ReadAllele::Nearest(smallvec::smallvec![1, 3]), Some(ALT))]
+    #[case::nearest_ref_alt_tie(ReadAllele::Nearest(smallvec::smallvec![0, 2]), None)]
+    #[case::anchored_no_match(ReadAllele::NoMatch { anchored: true }, Some(OTHER))]
+    #[case::free_no_match(ReadAllele::NoMatch { anchored: false }, None)]
+    #[case::not_read(ReadAllele::NotRead, None)]
+    fn pileup_allele_maps_every_read_allele_shape(
+        #[case] allele: ReadAllele,
+        #[case] expected: Option<usize>,
+    ) {
+        assert_eq!(pileup_allele(&allele), expected);
+    }
+
+    /// An indel read of the ALT's length but other bases: in `C>CTTT` outside a repeat (0-based
+    /// 43), a read inserting `AAA` is three edits from every candidate, so OTHER, where the
+    /// length reader counts its length change as the ALT.
+    #[test]
+    fn haplotype_counts_an_indel_read_of_other_bases_as_other() {
+        let r = reference();
+        let record = "chr1\t44\t.\tC\tCTTT\t50\tPASS\t.\tGT\t0/1";
+        let (ttt, aaa) = (
+            format!("{}TTT{}", &r[20..44], &r[44..90]),
+            format!("{}AAA{}", &r[20..44], &r[44..90]),
+        );
+        let reads =
+            test_reads(&[("ttt", 20, "24M3I46M", &ttt, 60), ("aaa", 20, "24M3I46M", &aaa, 60)]);
+        assert_eq!(counts_with(&r, record, &reads, &haplotype()), (2, high([0, 1, 1])));
+        assert_eq!(
+            counts_with(&r, record, &reads, &PileupOptions::default()),
+            (2, high([0, 2, 0]))
+        );
+    }
+
+    /// An indel read of the ALT's length but another base, within two edits of REF and the ALT
+    /// alike, is not counted: in `C>CT` outside a repeat (0-based 43), a read inserting `G` is one
+    /// edit from REF (the `G` deleted) and one from the ALT (the `G` for the `T`), so tied, where
+    /// the length reader counts its length change as the ALT. This is in keeping with GATK's
+    /// `DepthPerAlleleBySample`, which leaves a read informative of no single allele out of `AD`.
+    #[test]
+    fn haplotype_leaves_a_read_tied_between_ref_and_the_alt_uncounted() {
+        let r = reference();
+        let record = "chr1\t44\t.\tC\tCT\t50\tPASS\t.\tGT\t0/1";
+        let g = format!("{}G{}", &r[20..44], &r[44..90]);
+        let reads = test_reads(&[("g", 20, "24M1I46M", &g, 60)]);
+        assert_eq!(counts_with(&r, record, &reads, &haplotype()), (1, [[0; 3]; 3]));
+        assert_eq!(
+            counts_with(&r, record, &reads, &PileupOptions::default()),
+            (1, high([0, 1, 0]))
+        );
+    }
+
+    /// A stutter read is its nearer allele: in `C>CA` at the A10 run, a read inserting two As is
+    /// one edit from the ALT and two from REF, so ALT, where the length reader counts it OTHER.
+    #[test]
+    fn haplotype_counts_a_stutter_read_as_the_nearer_allele() {
+        let r = reference();
+        let record = "chr1\t80\t.\tC\tCA\t50\tPASS\t.\tGT\t0/1";
+        let plus2 = format!("{}AA{}", &r[50..80], &r[80..120]);
+        let reads = test_reads(&[("plus2", 50, "30M2I40M", &plus2, 60)]);
+        assert_eq!(counts_with(&r, record, &reads, &haplotype()), (1, high([0, 1, 0])));
+        assert_eq!(
+            counts_with(&r, record, &reads, &PileupOptions::default()),
+            (1, high([0, 0, 1]))
+        );
+    }
+
+    /// A read tied between two ALTs is ALT: in `A>AT,AG` at the last A of the A10 run (0-based
+    /// 89), a read inserting one low-quality base (which matches any) matches both ALTs exactly.
+    #[test]
+    fn haplotype_counts_a_read_tied_between_two_alts_as_alt() {
+        let r = reference();
+        let record = "chr1\t90\t.\tA\tAT,AG\t50\tPASS\t.\tGT\t1/2";
+        let bases = format!("{}C{}", &r[50..90], &r[90..120]);
+        let mut quals = vec![30; bases.len()];
+        quals[40] = 5;
+        let reads = [TestRead {
+            quals: Some(&quals),
+            bases: Some(&bases),
+            ..read("x", 50, "40M1I30M", 60)
+        }];
+        assert_eq!(counts_with(&r, record, &reads, &haplotype()), (1, high([0, 1, 0])));
+    }
+
+    /// A read tied between REF and an ALT is not counted: in `A>T,AT` at 0-based 89, a read
+    /// inserting an A is one edit from REF and from `AT` (nearest); in `CA>C` at the A10 run, a
+    /// read ending inside the run matches both exactly.
+    #[test]
+    fn haplotype_does_not_count_a_read_tied_between_ref_and_alt() {
+        let r = reference();
+        let record = "chr1\t90\t.\tA\tT,AT\t50\tPASS\t.\tGT\t0/2";
+        let inserted = format!("{}A{}", &r[50..90], &r[90..119]);
+        let reads = test_reads(&[
+            ("ref", 50, "70M", &r[50..120], 60),
+            ("inserted", 50, "40M1I29M", &inserted, 60),
+        ]);
+        assert_eq!(counts_with(&r, record, &reads, &haplotype()), (2, high([1, 0, 0])));
+        let record = "chr1\t80\t.\tCA\tC\t50\tPASS\t.\tGT\t0/1";
+        let reads = test_reads(&[("ending", 50, "35M", &r[50..85], 60)]);
+        assert_eq!(counts_with(&r, record, &reads, &haplotype()), (1, [[0; 3]; 3]));
+    }
+
+    /// A read free at one end that matches nothing is not counted, where one aligned at both
+    /// anchors with the same bases is OTHER: in `C>CA` at the A10 run, reads with Ts from 0-based
+    /// 83, soft-clipped or aligned.
+    #[test]
+    fn haplotype_does_not_count_a_free_end_read_matching_nothing() {
+        let r = reference();
+        let record = "chr1\t80\t.\tC\tCA\t50\tPASS\t.\tGT\t0/1";
+        let bases = format!("{}{}", &r[50..83], "T".repeat(37));
+        let clipped = test_reads(&[("clipped", 50, "33M37S", &bases, 60)]);
+        assert_eq!(counts_with(&r, record, &clipped, &haplotype()), (1, [[0; 3]; 3]));
+        let aligned = test_reads(&[("aligned", 50, "70M", &bases, 60)]);
+        assert_eq!(counts_with(&r, record, &aligned, &haplotype()), (1, high([0, 0, 1])));
+    }
+
+    /// A read deleted over one anchor is free at that end, and is the ALT its bases from the
+    /// other anchor match: `C>CA` at the A10 run, a read inserting an A and deleting over the
+    /// last anchor.
+    #[test]
+    fn haplotype_counts_a_read_deleted_over_one_anchor() {
+        let r = reference();
+        let record = "chr1\t80\t.\tC\tCA\t50\tPASS\t.\tGT\t0/1";
+        let alleles = HaplotypeAlleles::of_record(r.as_bytes(), 80, b"C", &["CA"], FLANK).unwrap();
+        let last = alleles.anchors().1 as usize;
+        let bases = format!("{}A{}{}", &r[50..80], &r[80..last - 1], &r[last + 3..last + 23]);
+        let cigar = format!("30M1I{}M4D20M", last - 1 - 80);
+        let reads = test_reads(&[("deleting", 50, &cigar, &bases, 60)]);
+        assert_eq!(counts_with(&r, record, &reads, &haplotype()), (1, high([0, 1, 0])));
+        // The length reader needs it aligned at both anchors.
+        assert_eq!(counts_with(&r, record, &reads, &PileupOptions::default()), (1, [[0; 3]; 3]));
+    }
+
+    /// A base below the base quality matches any: `C>CA` at the A10 run, a read inserting an A
+    /// with three other bases in the run is ALT when they are of low quality, and OTHER (three
+    /// edits from the ALT) otherwise.
+    #[test]
+    fn haplotype_wildcards_low_quality_bases() {
+        let r = reference();
+        let record = "chr1\t80\t.\tC\tCA\t50\tPASS\t.\tGT\t0/1";
+        let mut bases = format!("{}A{}", &r[50..80], &r[80..120]).into_bytes();
+        let changed = [82 - 50 + 1, 84 - 50 + 1, 86 - 50 + 1];
+        for &at in &changed {
+            bases[at] = b'C';
+        }
+        let bases = String::from_utf8(bases).unwrap();
+        let mut quals = vec![30; bases.len()];
+        for &at in &changed {
+            quals[at] = 5;
+        }
+        let low = [TestRead {
+            quals: Some(&quals),
+            bases: Some(&bases),
+            ..read("low", 50, "30M1I40M", 60)
+        }];
+        assert_eq!(counts_with(&r, record, &low, &haplotype()), (1, high([0, 1, 0])));
+        let high_quality = test_reads(&[("high", 50, "30M1I40M", &bases, 60)]);
+        assert_eq!(counts_with(&r, record, &high_quality, &haplotype()), (1, high([0, 0, 1])));
+    }
+
+    /// SEQ `=` bases are the reference's under `haplotype`: in `CA>C,TA`, a read of `=` is REF;
+    /// the length reader compares its literal `=` with the same-length ALT's base, so OTHER, as
+    /// before.
+    #[test]
+    fn haplotype_resolves_equals_bases() {
+        let r = reference();
+        let record = "chr1\t80\t.\tCA\tC,TA\t50\tPASS\t.\tGT\t0/1";
+        let equals = "=".repeat(70);
+        let reads = test_reads(&[("equals", 50, "70M", &equals, 60)]);
+        assert_eq!(counts_with(&r, record, &reads, &haplotype()), (1, high([1, 0, 0])));
+        assert_eq!(
+            counts_with(&r, record, &reads, &PileupOptions::default()),
+            (1, high([0, 0, 1]))
+        );
+    }
+
+    /// An indel record without a pure insertion or deletion allele (`CT>GTT` of [`RECORDS`]) is
+    /// counted under `haplotype`, and not under `length`.
+    #[test]
+    fn haplotype_counts_an_indel_record_without_a_tract() {
+        let r = reference();
+        let gtt = format!("{}GTT{}", &r[70..99], &r[101..140]);
+        let reads =
+            test_reads(&[("ref", 70, "70M", &r[70..140], 60), ("gtt", 70, "31M1I39M", &gtt, 60)]);
+        let dir = TempDir::new().unwrap();
+        let fixture = fixture(dir.path(), &RECORDS[1..2], &reads);
+        let annotations = ReadAnnotationOptions::default();
+        let measure = |options: &PileupOptions| {
+            let sites = measure_sites(
+                &fixture.inputs(),
+                &["chr1"],
+                options,
+                Pass::Both(&annotations),
+                "test",
+            )
+            .unwrap();
+            let [site] = sites.as_slice() else { panic!("{sites:?}") };
+            (site.counted, site.row.n_reads, site.row.counts)
+        };
+        assert_eq!(measure(&haplotype()), (true, 2, high([1, 1, 0])));
+        assert_eq!(measure(&PileupOptions::default()), (false, 0, [[0; 3]; 3]));
+    }
+
+    /// A record whose window is longer than [`crate::haplotype_alleles::MAX_WINDOW`] is read by
+    /// its length under `haplotype` too: `CA>C` at a run of 300 As.
+    #[test]
+    fn haplotype_falls_back_to_length_over_a_long_window() {
+        let length = crate::haplotype_alleles::MAX_WINDOW as usize;
+        let r = format!("{}{}{}", "CGTC".repeat(20), "A".repeat(length), "GCTG".repeat(20));
+        let record = "chr1\t80\t.\tCA\tC\t50\tPASS\t.\tGT\t0/1";
+        let deleted = format!("{}{}", &r[50..150], &r[151..420]);
+        let reads = test_reads(&[
+            ("ref", 50, "370M", &r[50..420], 60),
+            ("del", 50, "100M1D269M", &deleted, 60),
+        ]);
+        let target = pileup_target(r.as_bytes(), 80, b"CA", &["C"], &haplotype()).unwrap();
+        assert!(matches!(target.site.map(|site| site.kind), Some(SiteKind::Indel { .. })));
+        let counts = counts_with(&r, record, &reads, &haplotype());
+        assert_eq!(counts, (2, high([1, 1, 0])));
+        assert_eq!(counts, counts_with(&r, record, &reads, &PileupOptions::default()));
+    }
+
+    /// SNP records are counted alike under both settings, `=` bases included (a mismatch).
+    #[test]
+    fn haplotype_leaves_snp_counts_unchanged() {
+        let dir = TempDir::new().unwrap();
+        let bases = bases_of(&SNP_READS);
+        let mut reads = snp_reads(&SNP_READS, &bases);
+        let equals = "=".repeat(70);
+        reads.push(TestRead { bases: Some(&equals), ..read("equals", 90, "70M", 60) });
+        let records = [RECORDS[2], "chr1\t128\t.\tCT\tCA,GT\t50\tPASS\t.\tGT\t1/2"];
+        let fixture = fixture(dir.path(), &records, &reads);
+        let rows = |options: &PileupOptions| {
+            measure_pileup(&fixture.inputs(), &["chr1"], options).unwrap()
+        };
+        let length = rows(&PileupOptions::default());
+        assert_eq!(length.len(), 2);
+        assert_eq!(length[0].counts, [[1, 1, 2], [0, 0, 3], [0, 0, 2]]);
+        assert_eq!(rows(&haplotype()), length);
+    }
+
+    /// A same-length ALT of an indel record is a candidate: in `A>T,AT` at 0-based 89, a read
+    /// with a `T` there is ALT.
+    #[test]
+    fn haplotype_reads_a_same_length_alt_of_an_indel_record() {
+        let r = reference();
+        let record = "chr1\t90\t.\tA\tT,AT\t50\tPASS\t.\tGT\t1/2";
+        let t = format!("{}T{}", &r[50..89], &r[90..120]);
+        let reads = test_reads(&[("ref", 50, "70M", &r[50..120], 60), ("t", 50, "70M", &t, 60)]);
+        let target = pileup_target(r.as_bytes(), 90, b"A", &["T", "AT"], &haplotype()).unwrap();
+        assert_eq!(target.site.map(|site| site.kind), Some(SiteKind::Haplotype));
+        assert_eq!(counts_with(&r, record, &reads, &haplotype()), (2, high([1, 1, 0])));
+    }
+
+    /// The counts of `record` (`pos`, `reference`, `alts`) on `contig` from `reads`, as its
+    /// target with `options` reads them, and the target's site kind. Unlike [`counts_with`], it
+    /// measures records [`measure_sites`] refuses (a REF past the contig's end) and settings
+    /// that do not parse (`flank0`).
+    fn target_counts(
+        contig: &str,
+        (pos, reference, alts): (u64, &[u8], &[&str]),
+        reads: &[TestRead<'_>],
+        options: &PileupOptions,
+    ) -> (Option<SiteKind>, u64, AlleleCounts) {
+        let dir = TempDir::new().unwrap();
+        let bam = write_bam(dir.path(), "reads.bam", contig.len() as u64, reads);
+        let mut reader = rust_htslib::bam::IndexedReader::from_path(&bam).unwrap();
+        let target = pileup_target(contig.as_bytes(), pos, reference, alts, options).unwrap();
+        let kind = target.site.as_ref().map(|site| site.kind.clone());
+        let targets = [target];
+        let measured = measure_targets(
+            &mut reader,
+            0,
+            &targets,
+            options,
+            None,
+            contig.as_bytes(),
+            CLUSTER_GAP,
+        )
+        .unwrap();
+        let [(accumulator, _)] = measured.as_slice() else { panic!("{measured:?}") };
+        (kind, accumulator.n_reads, accumulator.counts)
+    }
+
+    /// The reader cannot read a record whose REF runs past the contig's end, nor any with a
+    /// flank of 0: both fall back to the length site under `alleles=haplotype`, with its counts.
+    #[rstest::rstest]
+    #[case::ref_past_the_contig_end(true)]
+    #[case::flank_0(false)]
+    fn haplotype_falls_back_to_length_when_the_reader_cannot_read_the_record(
+        #[case] past_the_end: bool,
+    ) {
+        let r = reference();
+        // `CA>C` at the A10 run; or, on the contig cut after its fifth A, a deletion of one A
+        // whose REF runs on past the cut.
+        let (contig, flank) = if past_the_end { (&r[..85], FLANK) } else { (&r[..], 0) };
+        let record: (u64, &[u8], &[&str]) =
+            if past_the_end { (80, b"CAAAAAA", &["CAAAAA"]) } else { (80, b"CA", &["C"]) };
+        assert!(
+            HaplotypeAlleles::of_record(contig.as_bytes(), record.0, record.1, record.2, flank)
+                .is_none()
+        );
+        let deleted = format!("{}{}", &r[50..85], &r[86..120]);
+        let reads: Vec<TestRead<'_>> = if past_the_end {
+            test_reads(&[("ref", 40, "45M", &r[40..85], 60)])
+        } else {
+            test_reads(&[
+                ("ref", 50, "70M", &r[50..120], 60),
+                ("del", 50, "35M1D34M", &deleted, 60),
+            ])
+        };
+        let length = PileupOptions { flank, ..PileupOptions::default() };
+        let haplotype = PileupOptions { alleles: PileupAlleles::Haplotype, ..length };
+        let counts = target_counts(contig, record, &reads, &haplotype);
+        assert!(matches!(counts.0, Some(SiteKind::Indel { .. })), "{counts:?}");
+        // Past the end, no read is aligned at the last anchor; with a flank of 0, both count.
+        let read = if past_the_end { (1, [[0; 3]; 3]) } else { (2, high([1, 1, 0])) };
+        assert_eq!((counts.1, counts.2), read);
+        assert_eq!(counts, target_counts(contig, record, &reads, &length));
+    }
+
+    /// A haplotype site counts the reads overlapping its anchors, flank-only reads too, up to
+    /// one past [`MAX_READS`]: `C>CA` at the A10 run.
+    #[test]
+    fn haplotype_site_counts_reads_over_its_anchor_span() {
+        let r = reference();
+        let record = "chr1\t80\t.\tC\tCA\t50\tPASS\t.\tGT\t0/1";
+        let alleles = HaplotypeAlleles::of_record(r.as_bytes(), 80, b"C", &["CA"], FLANK).unwrap();
+        let (first, last) = alleles.anchors();
+        let target = pileup_target(r.as_bytes(), 80, b"C", &["CA"], &haplotype()).unwrap();
+        assert_eq!(
+            target.site.map(|site| (site.kind, site.span)),
+            Some((SiteKind::Haplotype, (first, last + 1)))
+        );
+        let (first, last) = (first as usize, last as usize);
+        // Reads ending at, or starting from, each anchor overlap it; those beside them do not.
+        let bounds = [
+            ("before", first - 20, 20),
+            ("at_first", first - 19, 20),
+            ("at_last", last, 20),
+            ("after", last + 1, 20),
+        ];
+        let cigars: Vec<String> = bounds.iter().map(|&(_, _, len)| format!("{len}M")).collect();
+        let reads: Vec<TestRead<'_>> = bounds
+            .iter()
+            .zip(&cigars)
+            .map(|(&(name, start, len), cigar)| TestRead {
+                bases: Some(&r[start..start + len]),
+                ..read(name, start as i64, cigar, 60)
+            })
+            .collect();
+        assert_eq!(counts_with(&r, record, &reads, &haplotype()), (2, [[0; 3]; 3]));
+        // Reads over the first anchor alone use up the cap before the ALT reads after them.
+        let names: Vec<String> = (0..MAX_READS + 100).map(|i| format!("flank{i}")).collect();
+        let alt = format!("{}A{}", &r[50..80], &r[80..120]);
+        let mut reads: Vec<TestRead<'_>> = names
+            .iter()
+            .map(|name| TestRead {
+                bases: Some(&r[first - 34..first + 1]),
+                ..read(name, (first - 34) as i64, "35M", 60)
+            })
+            .collect();
+        reads.extend(
+            (0..10).map(|_| TestRead { bases: Some(&alt), ..read("alt", 50, "30M1I40M", 60) }),
+        );
+        let counts = counts_with(&r, record, &reads, &haplotype());
+        assert_eq!(counts, (MAX_READS + 1, [[0; 3]; 3]));
+    }
+
+    /// A haplotype site's span is clipped to the contig, and a read free at the contig's end is
+    /// read from its other anchor: `AAA` inserted after a C at 0-based 3, and at 0-based 167.
+    #[rstest::rstest]
+    #[case::contig_start(4, 0, "4M3I66M")]
+    #[case::contig_end(168, 100, "68M3I2M")]
+    fn haplotype_site_at_a_contig_end(#[case] pos: u64, #[case] start: usize, #[case] cigar: &str) {
+        let r = reference();
+        let at = pos as usize;
+        assert_eq!(&r[at - 1..at], "C");
+        let record = format!("chr1\t{pos}\t.\tC\tCAAA\t50\tPASS\t.\tGT\t0/1");
+        let target = pileup_target(r.as_bytes(), pos, b"C", &["CAAA"], &haplotype()).unwrap();
+        let (first, last) = HaplotypeAlleles::of_record(r.as_bytes(), pos, b"C", &["CAAA"], FLANK)
+            .unwrap()
+            .anchors();
+        assert!(first < 0 || last >= r.len() as i64);
+        let span = (first.max(0), (last + 1).min(r.len() as i64));
+        assert_eq!(target.site.map(|site| site.span), Some(span));
+        let end = start + 70;
+        let bases = format!("{}AAA{}", &r[start..at], &r[at..end]);
+        let reads = test_reads(&[("alt", start as i64, cigar, &bases, 60)]);
+        assert_eq!(counts_with(&r, &record, &reads, &haplotype()), (1, high([0, 1, 0])));
     }
 }
