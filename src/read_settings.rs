@@ -37,8 +37,9 @@ pub struct ReadSettings {
 impl ReadSettings {
     /// The settings that alleles are read with: the base quality and the flank (the MAPQ only
     /// decides whether a read is counted, or its bin). Consumers whose settings have the same key
-    /// can share one pass over the reads, and (as they read a read's allele without the genotype)
-    /// one classification of each read's allele, which each maps in its own way.
+    /// can share one pass over the reads; those that both read a read's allele by its haplotypes
+    /// (the read annotations, and the pileup under `alleles=haplotype`) also share one
+    /// classification of each read's allele, which each maps in its own way.
     #[must_use]
     pub fn alleles_key(&self) -> (u8, u64) {
         (self.min_base_quality, self.flank)
@@ -46,11 +47,7 @@ impl ReadSettings {
 
     /// Parses comma-separated settings over these (the defaults): `mapqN`, `bqN` and `flankN`,
     /// each at most once, in any order (`default` alone is the defaults), and, if `extra` is
-    /// given, a setting of the caller's own at most once. `extra` is `(prefix, label)`:
-    ///
-    /// - `prefix` starts the setting (e.g. `maxreads`, for `maxreadsN`) and must neither start
-    ///   with nor be a prefix of `mapq`, `bq` or `flank`.
-    /// - `label` names the setting in errors (e.g. `maxreadsN`).
+    /// given, a setting of the caller's own at most once (see [`ExtraSetting`]).
     ///
     /// `parse_extra` is given the value (the text after the prefix) and the whole item. `kind`
     /// names the settings in errors (e.g. `pileup`).
@@ -60,35 +57,43 @@ impl ReadSettings {
     /// Returns an error, which says what is expected (naming `extra`'s label), if an item is not a
     /// setting, is given twice, or its value is not a number in range (the flank's is
     /// [`crate::strlen::check_flank`]'s), or `parse_extra`'s.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `extra`'s prefix starts with, or is a prefix of, `mapq`, `bq` or `flank`.
     pub fn parse_over_with<F>(
         mut self,
         text: &str,
         kind: &str,
-        extra: Option<(&str, &str)>,
+        extra: Option<ExtraSetting<'_>>,
         mut parse_extra: F,
     ) -> Result<Self>
     where
         F: FnMut(&str, &str) -> Result<()>,
     {
-        debug_assert!(extra.is_none_or(|(extra, _)| {
-            ["mapq", "bq", "flank"]
-                .iter()
-                .all(|own| !own.starts_with(extra) && !extra.starts_with(own))
-        }));
+        assert!(
+            extra.is_none_or(|ExtraSetting { prefix, .. }| {
+                ["mapq", "bq", "flank"]
+                    .iter()
+                    .all(|own| !own.starts_with(prefix) && !prefix.starts_with(own))
+            }),
+            "the {kind} setting prefix {:?} clashes with mapq, bq or flank",
+            extra.map(|extra| extra.prefix).unwrap_or_default()
+        );
         // The item each setting was given as, in the order mapq, bq, flank, extra.
         let mut given: [Option<&str>; 4] = [None; 4];
         for item in text.split(',').map(str::trim).filter(|item| !matches!(*item, "" | "default")) {
-            let extra_value = extra.and_then(|(prefix, _)| item.strip_prefix(prefix));
+            let extra_value = extra.and_then(|extra| item.strip_prefix(extra.prefix));
             let (index, name, value) = if let Some(value) = item.strip_prefix("mapq") {
                 (0, "mapqN", value)
             } else if let Some(value) = item.strip_prefix("bq") {
                 (1, "bqN", value)
             } else if let Some(value) = item.strip_prefix("flank") {
                 (2, "flankN", value)
-            } else if let (Some(value), Some((_, label))) = (extra_value, extra) {
-                (3, label, value)
+            } else if let (Some(value), Some(extra)) = (extra_value, extra) {
+                (3, extra.label, value)
             } else {
-                let expected = extra.map(|(_, label)| format!(", {label}")).unwrap_or_default();
+                let expected = extra.map(|extra| format!(", {}", extra.label)).unwrap_or_default();
                 bail!(
                     "unknown {kind} setting '{item}' (expected mapqN, bqN, flankN{expected} or \
                      default)"
@@ -111,6 +116,17 @@ impl ReadSettings {
         crate::strlen::check_flank(self.flank)?;
         Ok(self)
     }
+}
+
+/// A setting of a caller's own that [`ReadSettings::parse_over_with`] accepts beside `mapqN`,
+/// `bqN` and `flankN`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtraSetting<'a> {
+    /// The text that starts the setting (e.g. `maxreads`, for `maxreadsN`), which must neither
+    /// start with nor be a prefix of `mapq`, `bq` or `flank`.
+    pub prefix: &'a str,
+    /// The setting's name in errors (e.g. `maxreadsN`).
+    pub label: &'a str,
 }
 
 /// Parses a setting's number, or says in one message what `item` should have been.
@@ -186,5 +202,16 @@ mod tests {
     fn bad_settings_say_what_is_expected(#[case] text: &str, #[case] expected: &str) {
         let message = parse_over(DEFAULTS, text, "test").unwrap_err().to_string();
         assert!(message.starts_with(expected), "{message}");
+    }
+
+    /// An extra setting whose prefix would read one of the shared settings' items is refused in
+    /// every build.
+    #[rstest]
+    #[case::starts_with_a_setting("bqmax")]
+    #[case::prefix_of_a_setting("fl")]
+    #[should_panic(expected = "clashes with mapq, bq or flank")]
+    fn an_extra_setting_must_not_clash(#[case] prefix: &str) {
+        let extra = ExtraSetting { prefix, label: "test" };
+        let _ = DEFAULTS.parse_over_with("default", "test", Some(extra), |_, _| Ok(()));
     }
 }

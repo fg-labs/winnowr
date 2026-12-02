@@ -1225,12 +1225,13 @@ pub(crate) struct StrlenArgs {
 /// (from 1) and high (from 20, by default). Every MAPQ is counted, unlike HaplotypeCaller, which
 /// ignores reads below its minimum MAPQ; reads that are unmapped, secondary, supplementary,
 /// duplicates or QC-failed are not. A SNP's allele is the read's base at it (bases below the
-/// minimum base quality are not counted); an indel's is the read's length change across the
-/// indel's repeat tract (as `winnowr strlen` measures it, from reads aligned on flank bases
-/// outside it), compared with each allele's. Records of other types (e.g. MNPs) and indels
-/// without a pure insertion or deletion allele are skipped. Writes the settings and then one row
-/// per record; give the output(s) to `extract --pileup` or `score --pileup` (or let `score
-/// --alignments` count them itself, and write them with `--pileup-out`).
+/// minimum base quality are not counted); by default (alleles=length; see --settings), an indel's
+/// is the read's length change across the indel's repeat tract (as `winnowr strlen` measures it,
+/// from reads aligned on flank bases outside it), compared with each allele's. Records of other
+/// types (e.g. MNPs) are skipped, and so, under alleles=length, are indels without a pure
+/// insertion or deletion allele. Writes the settings and then one row per record; give the
+/// output(s) to `extract --pileup` or `score --pileup` (or let `score --alignments` count them
+/// itself, and write them with `--pileup-out`).
 #[derive(Debug, Args)]
 pub(crate) struct PileupArgs {
     /// The indexed VCF of the calls (the VCF given to `extract` or `score`).
@@ -1254,12 +1255,13 @@ pub(crate) struct PileupArgs {
     pub(crate) regions: Vec<String>,
 
     /// How reads are counted, as comma-separated settings over the defaults: mapqN (the lowest
-    /// MAPQ of the high bin), bqN (the minimum base quality of a SNP base) and flankN (the
-    /// aligned flank bases an indel read needs on each side of the repeat tract) and alleles=length
-    /// or alleles=haplotype (how an indel record's alleles are read: by the read's length change
-    /// across the repeat tract, the default, or by matching the read against every allele's
-    /// haplotype). The settings are recorded in the table; a model scores only tables measured as
-    /// its training tables were.
+    /// MAPQ of the high bin), bqN (the minimum base quality of a SNP base; under
+    /// alleles=haplotype, indel-read bases below it match any base), flankN (the aligned flank
+    /// bases an indel read needs on each side of the repeat tract; under alleles=haplotype, how
+    /// far outside the indel's window the anchors are) and alleles=length|haplotype (how an indel
+    /// record's alleles are read: by the read's length change across the repeat tract, the
+    /// default, or by matching the read against every allele's haplotype). The settings are
+    /// recorded in the table; a model scores only tables measured as its training tables were.
     #[arg(long, default_value_t = PileupOptions::default())]
     pub(crate) settings: PileupOptions,
 
@@ -3638,7 +3640,7 @@ fn score_with<F: FnOnce()>(
     let sample = summary.sample_name(&args.vcf);
     // The alignments feature source's annotations are measured before the table is built, as
     // dp_norm needs every call's depth; so is the pileup evidence, in the same pass when it
-    // reads alleles alike.
+    // shares the annotations' base quality and flank.
     let reads = read_inputs(&args.vcf, args.alignments.as_deref(), args.reference.as_deref()).map(
         |mut inputs| {
             inputs.expected_alignment = expected_alignment;
@@ -10719,8 +10721,8 @@ mod tests {
             }
 
             /// With the alignments feature source, the pileup counted with the read annotations
-            /// is written as `pileup` writes it, whether the pileup reads alleles as the
-            /// annotations do (one pass) or not (a pass of its own).
+            /// is written as `pileup` writes it, whether the pileup shares the annotations' base
+            /// quality and flank (one pass) or not (a pass of its own).
             #[rstest]
             #[case::alike(None)]
             #[case::not_alike(Some("mapq20,bq9,flank5"))]
@@ -10738,8 +10740,8 @@ mod tests {
                 let FeatureSource::VcfAlignments(annotations) = model.info.feature_source else {
                     panic!("{} is not of the alignments source", model.info.feature_source);
                 };
-                // One pass reads both only when the pileup reads alleles as the annotations do.
-                assert_eq!(options.reads_alleles_as(&annotations), settings.is_none());
+                // One pass reads both only when the pileup shares the annotations' reads.
+                assert_eq!(options.shares_reads_with(&annotations), settings.is_none());
                 let written = setup.path("score.pileup.tsv");
                 setup
                     .score(

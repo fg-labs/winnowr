@@ -172,8 +172,8 @@ it against every allele's haplotype, as GATK's `AS_RAW_MQ` compares reads with h
 - **The allele.** A read matching exactly one candidate has that allele (a base below base quality
   10, or `N`, matches any base); a read matching more than one is uninformative. A read matching
   none has the allele at the strictly smallest edit distance, if it is at most 2 (e.g. a read with
-  a sequencing error, or a stutter read one repeat unit from the called allele); otherwise it has
-  none.
+  a sequencing error, or a stutter read one repeat unit of one or two bases from the called
+  allele; a unit of three or more bases is more than two edits); otherwise it has none.
 
 Unit edit costs can tie where HaplotypeCaller's likelihoods would not: in `A>T,AT`, a read
 inserting `A` is one edit from both REF and `AT`, and counts for neither (GATK would credit `AT`).
@@ -187,10 +187,11 @@ alleles: it counts for one only if it is uniquely nearest, within two edits. The
 of a read whose alignment ends between the anchors are compared as any bases are, as far as the
 other anchor, so a read whose clipped bases there are not the allele's (an adapter, or a chimeric
 read) has an allele only if it is within two edits of one. Clipped bases past that anchor are not
-compared. Indel records without a pure
-insertion or deletion allele (e.g. `CA>GTT,GA`) are read too, though [`winnowr
-pileup`](../tools/pileup.md), whose counts are unchanged, gives them no row unless its indel
-alleles are read the same way (`alleles=haplotype`; see [Pileup features](pileup.md)).
+compared. Indel records without a pure insertion or deletion allele (e.g. `CA>GTT,GA`) are read
+too, though [`winnowr pileup`](../tools/pileup.md) gives them no row with its default allele
+reader (`alleles=length`), and counts them only when its indel alleles are read the same way
+(`alleles=haplotype`, for a record whose window is at most 300 bases; see [Pileup
+features](pileup.md)).
 
 A call at which no read is counted has no `mq` or `as_alt_frac`, and a `dp_norm` of 0. When more
 than half of the calls have no read counted, their median depth is 0, and `dp_norm` is missing for
@@ -229,7 +230,9 @@ pass, the annotations go on counting reads after the pileup evidence is full, or
 without changing the pileup counts. A cap below 600 changes the features. When no pileup evidence
 is measured, the pass counts no pileup evidence and has no pileup cap: it closes a call once its
 annotation sums are full, so a cap below 600 reads fewer reads. When the pileup evidence is measured
-too, a call is read until both its pileup counts and its annotation sums are full.
+in the same pass (its `bqN` and `flankN` are the alignment settings'), a call is read until both its
+pileup counts and its annotation sums are full; otherwise the annotations' pass stops at its cap,
+and the pileup evidence is read in a pass of its own.
 
 The flank sets both the bases beside a call within which a read counts, and how far beyond each
 end of the allele window the anchors are, between which a read is compared with each allele.

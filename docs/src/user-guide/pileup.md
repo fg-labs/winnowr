@@ -32,12 +32,13 @@ use up some of it, and the counts can be lower than the depth.
 
 `--settings` changes the counting, as comma-separated settings over the defaults
 `mapq20,bq10,flank5`: `mapqN` (the lowest MAPQ of the high bin), `bqN` (the minimum base quality of
-a SNP base) and `flankN` (the aligned flank bases an indel read needs on each side of the repeat
-tract, at most 10000). A fourth setting, `alleles=length|haplotype` (default `length`, which is
-not written), chooses how an indel record's alleles are read: `length` as above, `haplotype` by
-matching each read against every allele's haplotype (see below). The settings are written at the
-top of the table and kept in the feature table; a build from before `alleles` rejects a table or
-model that records it.
+a SNP base; with `alleles=haplotype`, an indel read's base below it matches any base) and `flankN`
+(the aligned flank bases an indel read needs on each side of the repeat tract, at most 10000; with
+`alleles=haplotype`, how far outside the indel's window the anchors are). A fourth setting,
+`alleles=length|haplotype` (default `length`, which is not written), chooses how an indel record's
+alleles are read: `length` as above, `haplotype` by matching each read against every allele's
+haplotype (see below). The settings are written at the top of the table and kept in the feature
+table; a build from before `alleles` rejects a table or model that records it.
 
 ### Reading indels by their haplotypes: `alleles=haplotype`
 
@@ -47,22 +48,42 @@ haplotype between two anchors, `flankN` bases outside the window over which the 
 placed. SNP records are counted as before.
 
 - A read that matches REF alone is a reference read, and one that matches only ALT alleles (one,
-  or several equally) is an alternate read. A read that matches no allele exactly is the allele
-  nearest to it, within two edits.
-- A read aligned at both anchors that is within two edits of no allele is "other". So is an indel
-  read of the ALT's length but other bases, which the length reading counts as the ALT; a stutter
-  read one unit off an allele is that allele, where the length reading counts it as "other".
+  or several) is an alternate read. A read that matches no allele exactly is the allele nearest to
+  it, if that is within two edits: one nearest to REF alone is a reference read, and one nearest
+  to ALT alleles alone (one, or several equally) an alternate read (e.g. a read inserting `TG` at
+  `A>AT,AG`, one edit from each ALT and two from REF).
+- A read that is as near to REF as to an ALT (matching both exactly, or at the same distance
+  within two edits) is not counted (as GATK's `AD` leaves out reads informative of no single
+  allele). So a read of the ALT's length but another base, within two edits of REF and the ALT
+  alike (e.g. a read inserting `G` at `C>CT`, one edit from each), is not counted, where the
+  length reading counts it as the ALT; nor is a read ending inside the repeat whose bases both
+  alleles have.
+- A read aligned at both anchors that is more than two edits from every allele is "other". An
+  indel read of the ALT's length but other bases is "other" only when it is more than two edits
+  from every allele (e.g. a read inserting `AAA` at `C>CTTT`); the length reading counts it as the
+  ALT either way.
+- A stutter read follows the same rules. One that matches an allele exactly is that allele, even
+  when it is one repeat unit off another (e.g. a read without the inserted A at `C>CA` matches REF
+  exactly, and is a reference read). One that matches no allele exactly is the allele nearest to
+  it within two edits. For repeat units of one or two bases, a read one unit off an allele is
+  within two edits of it, and so is that allele when no other allele is as near (e.g. a read
+  inserting two As at `C>CA` in an A run is one edit from the ALT and two from REF, so an
+  alternate read, where the length reading counts it as "other"). For longer units it is three or
+  more edits from that allele, so it is "other" (if aligned at both anchors) unless it is within
+  two edits of another allele.
 - A read that is not aligned at an anchor (its alignment ends, is soft-clipped, or has a deletion
-  there) is compared from its other anchor on, and is counted only if it matches an allele: never
-  as "other". A read that matches REF and an ALT equally (e.g. one ending inside the repeat) is not
+  there) is compared from its other anchor on, and is counted only if it is an allele by the rules
+  above (matching it, or nearest to it within two edits): never as "other".
+- A base below `bqN`, or an `N`, matches any base, rather than leaving the read uncounted. An
+  aligned `=` in SEQ is the reference base; an inserted or soft-clipped `=` is compared as written,
+  so it is a mismatch unless its quality is below `bqN`. A read without bases (`*` in SEQ) is not
   counted.
-- A base below `bqN` matches any base, rather than leaving the read uncounted. An aligned `=` in
-  SEQ is the reference base (an inserted or soft-clipped `=` stays a mismatch), and a read without
-  bases (`*` in SEQ) is not counted.
 - An indel record without a pure insertion or deletion allele (e.g. `CA>GTT`) is counted, unless
   its window is too long (see below), when it gets no counts as with `alleles=length`.
-- A record whose alleles can be placed over more than 300 bases (a long repeat) is read by its
-  length change, as with `alleles=length`.
+- A record whose alleles can be placed over more than 300 bases (a long repeat) is read as with
+  `alleles=length`: by its length change if it has a pure insertion or deletion allele, and
+  otherwise not counted. This is the only case read by length: `pileup` stops with an error at a
+  record whose REF runs past the end of its contig, and `flankN` is at least 1.
 - The reads counted towards the 600 cap are those overlapping the anchors.
 
 ## Training and scoring

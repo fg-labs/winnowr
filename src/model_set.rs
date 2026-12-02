@@ -58,8 +58,8 @@ pub enum Check {
     StrlenSettingsDiffer,
     /// The models need pileup evidence measured with different settings.
     PileupSettingsDiffer,
-    /// Models of the alignments source whose pileup reads alleles otherwise than their alignment
-    /// settings: `score` reads the reads twice.
+    /// Models of the alignments source whose pileup has another base quality or flank than their
+    /// alignment settings: `score` reads the reads twice.
     PileupAlignmentPasses,
     /// A region a model uses has no region BED.
     RegionMissing,
@@ -561,8 +561,8 @@ fn evidence_differs<E: ModelEvidence>(set: &ModelSet<'_>, check: Check) -> Optio
     evidence_settings::<E>(set).err().map(|error| Problem::error(check, None, error.to_string()))
 }
 
-/// [`Check::PileupAlignmentPasses`]: the pileup of a model of the alignments source reads alleles
-/// as its alignment settings do, so that one pass over the reads measures both.
+/// [`Check::PileupAlignmentPasses`]: the pileup of a model of the alignments source has its
+/// alignment settings' base quality and flank, so that one pass over the reads measures both.
 fn pileup_alignment_passes(set: &ModelSet<'_>) -> Vec<Problem> {
     set.paths
         .iter()
@@ -570,7 +570,7 @@ fn pileup_alignment_passes(set: &ModelSet<'_>) -> Vec<Problem> {
         .filter_map(|(path, info)| {
             let FeatureSource::VcfAlignments(options) = info.feature_source else { return None };
             let pileup = info.pileup_settings?;
-            (!pileup.reads_alleles_as(&options)).then(|| {
+            (!pileup.shares_reads_with(&options)).then(|| {
                 Problem::warning(
                     Check::PileupAlignmentPasses,
                     Some(path),
@@ -1866,7 +1866,8 @@ mod tests {
         assert!(problems[0].message.starts_with("--models need strlen evidence"), "{problems:?}");
     }
 
-    /// A model of the alignments source whose pileup reads alleles otherwise needs two passes.
+    /// A model of the alignments source whose pileup has another base quality or flank needs two
+    /// passes.
     #[test]
     fn a_pileup_read_otherwise_than_the_alignments_needs_two_passes() {
         let mut snp = info(VariantType::Snp);
