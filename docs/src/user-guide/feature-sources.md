@@ -226,9 +226,10 @@ where it takes the reads counted). Pileup evidence still counts at most 600 read
 alleles (and records a 601st read as overflow), and repeat-length evidence still measures at most
 600 reads, whatever the cap. When `score` measures the annotations and the pileup evidence in one
 pass, the annotations go on counting reads after the pileup evidence is full, or stop before it,
-without changing the pileup counts. A cap below 600 changes the features, but seldom reads fewer
-reads: most calls are read until their pileup counts, which the same pass measures even when no
-pileup evidence is written, are full.
+without changing the pileup counts. A cap below 600 changes the features. When no pileup evidence
+is measured, the pass counts no pileup evidence and has no pileup cap: it closes a call once its
+annotation sums are full, so a cap below 600 reads fewer reads. When the pileup evidence is measured
+too, a call is read until both its pileup counts and its annotation sums are full.
 
 The flank sets both the bases beside a call within which a read counts, and how far beyond each
 end of the allele window the anchors are, between which a read is compared with each allele.
