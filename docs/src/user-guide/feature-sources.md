@@ -189,7 +189,8 @@ other anchor, so a read whose clipped bases there are not the allele's (an adapt
 read) has an allele only if it is within two edits of one. Clipped bases past that anchor are not
 compared. Indel records without a pure
 insertion or deletion allele (e.g. `CA>GTT,GA`) are read too, though [`winnowr
-pileup`](../tools/pileup.md), whose counts are unchanged, gives them no row.
+pileup`](../tools/pileup.md), whose counts are unchanged, gives them no row unless its indel
+alleles are read the same way (`alleles=haplotype`; see [Pileup features](pileup.md)).
 
 A call at which no read is counted has no `mq` or `as_alt_frac`, and a `dp_norm` of 0. When more
 than half of the calls have no read counted, their median depth is 0, and `dp_norm` is missing for
@@ -467,7 +468,7 @@ On the 878,074 indel calls where all three have a value, the haplotype reader ag
 the length-based reader and 0.838, 0.073 and 75.5% without the nearest-allele step), and it gives
 a value at 57,551 more indel calls (records without a pure insertion or deletion allele, and reads
 the old windows did not anchor). chr20 alone gives the same ordering. The `pileup` rows on chr20
-were identical before and after.
+(read with the default `alleles=length`) were identical before and after.
 
 Reads whose alignment ends between the anchors, and their soft-clipped bases, account for much of
 that agreement. Reading only the reads aligned at both anchors, the haplotype reader agreed less

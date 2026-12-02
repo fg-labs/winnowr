@@ -169,10 +169,6 @@ impl HaplotypeAlleles {
 
     /// The 0-based anchors (first, last): `flank` bases outside the window on each side (the
     /// first may be negative, and the last past the contig's end).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the pileup's haplotype alleles will read it")
-    )]
     pub fn anchors(&self) -> (i64, i64) {
         (self.first, self.last)
     }
