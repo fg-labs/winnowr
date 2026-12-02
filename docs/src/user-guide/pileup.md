@@ -51,7 +51,10 @@ placed. SNP records are counted as before.
   or several) is an alternate read. A read that matches no allele exactly is the allele nearest to
   it, if that is within two edits: one nearest to REF alone is a reference read, and one nearest
   to ALT alleles alone (one, or several equally) an alternate read (e.g. a read inserting `TG` at
-  `A>AT,AG`, one edit from each ALT and two from REF).
+  `A>AT,AG`, one edit from each ALT and two from REF). This follows GATK's `AD` rule (a read
+  counts only for the one allele it favours) over the pileup's alleles: the ALTs share one count,
+  so a read tied between ALTs favours it over REF. The read-measured annotations, which are kept
+  per ALT, leave such a read out, as `AD` does.
 - A read that is as near to REF as to an ALT (matching both exactly, or at the same distance
   within two edits) is not counted (as GATK's `AD` leaves out reads informative of no single
   allele). So a read of the ALT's length but another base, within two edits of REF and the ALT
