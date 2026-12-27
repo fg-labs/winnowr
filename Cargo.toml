@@ -58,7 +58,7 @@ indexmap = { version = "2.14.2", features = ["serde"] }
 # Nonblocking regular-file observation cannot hang if a path is replaced by a FIFO.
 libc = "0.2.191"
 log = "0.4.35"
-mimalloc = { version = "0.1.52", default-features = false }
+mimalloc = { version = "3.7.3", default-features = false }
 parquet = { version = "60.2.0", default-features = false, features = ["arrow", "snap", "zstd"] }
 rayon = "1.12.0"
 # SHA-256 of region BEDs, recorded in tables and models so that scoring can tell a BED from
